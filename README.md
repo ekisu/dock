@@ -26,7 +26,7 @@ cargo install --path . --locked
 3. Connect and run commands:
 
 ```sh
-dock auth codex --host spatula
+dock auth
 dock new spatula --provider codex
 dock ls
 dock exec spatula -- uname -a
@@ -35,7 +35,10 @@ dock ssh spatula
 dock stop spatula
 ```
 
-`dock auth codex` also prompts for a profile if `--host` is omitted.
+`dock auth` (or `dock auth codex`) guides setup and checks SSH access.
+Enter `spatula` or `ssh spatula` at the prompt. If the profile is missing,
+create it in Codex Desktop and retry in the same prompt. For scripts, use
+`dock auth codex --host spatula` to check once without prompting for a name.
 `new` checks the profile and remote paths before saving. It defaults to the
 same SSH profile as the workspace name. To pick a different alias, start
 in a specific directory or activate an existing remote development shell:

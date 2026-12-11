@@ -26,9 +26,11 @@ enum Provider {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Check access through a Codex Desktop SSH profile
+    /// Guide SSH setup and test access to a running Codex workspace
     Auth {
+        #[arg(default_value = "codex")]
         provider: Provider,
+        /// Check this SSH profile once instead of prompting
         #[arg(long, value_parser=id)]
         host: Option<String>,
     },
@@ -135,6 +137,35 @@ fn read(path: &Path) -> Result<Workspace> {
     Ok(w)
 }
 
+fn prompt_profile() -> Result<String> {
+    eprintln!("Codex Cloud SSH setup\n{}", ssh::SETUP);
+    eprintln!("Enter the profile name or a simple 'ssh NAME' command. Never paste keys or tokens.");
+    loop {
+        eprint!("SSH profile (Ctrl-D to cancel): ");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
+            eprintln!();
+            bail!("no profile provided; run dock auth in a terminal or use dock auth --host NAME");
+        }
+        // Parse only an alias. Never execute pasted commands or SSH options.
+        let words: Vec<_> = line.split_whitespace().collect();
+        let host = match words.as_slice() {
+            [name] | ["ssh", name] if id(name).is_ok() => *name,
+            _ => {
+                eprintln!(
+                    "Expected a profile name like spatula or 'ssh spatula', without options."
+                );
+                continue;
+            }
+        };
+        match ssh::verify(host) {
+            Ok(()) => return Ok(host.to_owned()),
+            Err(err) => eprintln!("{err:#}"),
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let action = Cli::parse().command;
     let dir = home()?;
@@ -145,18 +176,14 @@ fn run() -> Result<()> {
             host,
         } => {
             let host = match host {
-                Some(h) => h,
-                None => {
-                    eprintln!("{}", ssh::SETUP);
-                    eprint!("SSH profile name: ");
-                    io::stderr().flush()?;
-                    let mut line = String::new();
-                    io::stdin().read_line(&mut line)?;
-                    id(line.trim()).map_err(anyhow::Error::msg)?
+                Some(h) => {
+                    ssh::verify(&h)?;
+                    h
                 }
+                None => prompt_profile()?,
             };
-            ssh::verify(&host)?;
             println!("Authenticated via {host}");
+            eprintln!("To register this workspace: dock new {host} --provider codex");
         }
         Action::New {
             name,

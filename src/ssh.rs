@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub const SETUP: &str = "In Codex Desktop, open the cloud runtime, choose SSH → Set up SSH and create a profile. Use its name, not the full ssh command.";
+pub const SETUP: &str = "1. Open a running cloud chat in Codex Desktop with SSH enabled.\n2. Choose SSH → Set up SSH, name the profile, then select Create and copy command.";
 
 fn ssh() -> Command {
     let mut cmd = Command::new("ssh");
