@@ -73,8 +73,12 @@ affects future workspaces only. `--machine none` still applies the project's
 
 ## Lease consumers
 
-The [agent example](devenv.nix) imports `./.dock/module.nix`
-supplied at provisioning. `dock.opencode.enable` adds `dock-opencode` (job);
+Dock imports its module through the remote `devenv.local.nix`. No import is
+needed in your project. The [agent example](devenv.nix) enables OpenCode only
+when that module is available, so plain `devenv shell` works locally. To keep
+all Dock settings out of Git, use the personal profile above instead.
+
+`dock.opencode.enable` adds `dock-opencode` (job);
 `dock.opencode.serve` also adds the workspace server on loopback port 4096.
 The server waits for a grant. Its Basic auth user is `opencode`; the generated
 password lives in its private `/dev/shm/dock-consumer-*/server-password`
