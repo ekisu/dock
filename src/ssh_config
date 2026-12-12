@@ -1,0 +1,12 @@
+Host *.dock
+    User agent
+    BatchMode yes
+    ForwardAgent no
+    IdentityAgent none
+    PreferredAuthentications none
+    StrictHostKeyChecking yes
+    UpdateHostKeys no
+    UserKnownHostsFile /dev/null
+    GlobalKnownHostsFile /dev/null
+    KnownHostsCommand /usr/bin/env dock ssh-key %n
+    ProxyCommand /usr/bin/env dock proxy %n

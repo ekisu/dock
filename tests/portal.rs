@@ -45,3 +45,55 @@ fn portal_rejects_shell_tokens_and_never_falls_back_on_tunnel_failure() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn wildcard_resolves_only_registered_portals_and_pins_their_key() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_dock"))
+            .env("DOCK_HOME", dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let config = run(&["ssh", "--config"]);
+    assert!(config.status.success());
+    let path = dir.path().join("config");
+    fs::write(&path, config.stdout).unwrap();
+    let ssh = Command::new("ssh")
+        .args(["-G", "-F"])
+        .arg(path)
+        .arg("demo.dock")
+        .output()
+        .unwrap();
+    assert!(ssh.status.success());
+    let options = String::from_utf8(ssh.stdout).unwrap();
+    assert!(options.contains("proxycommand /usr/bin/env dock proxy"));
+    assert!(options.contains("knownhostscommand /usr/bin/env dock ssh-key"));
+    let key = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}", "A".repeat(43));
+    let cli = dir.path().join("codex");
+    fs::write(&cli, "#!/bin/sh\necho \"$@\"\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    let workspace = serde_json::json!({
+        "host":"dock-cloud","cwd":"/workspace/dock.123456789012",
+        "portal":{"user":"agent","environment":"ccarenv_demo","host_key":key,
+                  "codex":cli,"revision":null}
+    });
+    fs::write(dir.path().join("demo.json"), workspace.to_string()).unwrap();
+    fs::write(dir.path().join("profile.json"), r#"{"host":"cloud"}"#).unwrap();
+    let result = run(&["ssh-key", "demo.dock"]);
+    assert_eq!(result.stdout, format!("demo.dock {key}\n").as_bytes());
+    let proxy = run(&["proxy", "demo.dock"]);
+    assert_eq!(
+        proxy.stdout,
+        b"tcp-tunnel --environment-id ccarenv_demo --port 22\n"
+    );
+    for host in ["demo", "../demo.dock", "missing.dock", "profile.dock"] {
+        for action in ["proxy", "ssh-key"] {
+            let out = run(&[action, host]);
+            assert!(!out.status.success());
+            assert!(out.stdout.is_empty());
+        }
+    }
+}

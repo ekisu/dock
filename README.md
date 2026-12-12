@@ -24,6 +24,7 @@ Manager module with `inputs` in scope:
   programs.dock = {
     enable = true;
     enableOpenCodeSkill = true; # optional
+    enableSSHIntegration = true; # optional; see OpenSSH below
   };
 }
 ```
@@ -74,6 +75,35 @@ templates without changing them. If the name is taken by an incompatible
 template or publication is incomplete, resolve it in Codex Cloud and
 run `dock auth` again. The configuration API is internal, and account
 policies may restrict template creation or SSH.
+
+## OpenSSH and remote editors
+
+For portal workspaces, put `Include ~/.ssh/dock.conf` at the **top** of
+`~/.ssh/config`, before any `Host` or `Match` blocks. Home Manager's
+`enableSSHIntegration` installs the snippet with an absolute Dock path.
+Otherwise put Dock on PATH and create the snippet once:
+
+```sh
+dock ssh --config > ~/.ssh/dock.conf
+```
+
+Use the alias from `dock ls` as an SSH host, including in remote editors:
+
+```sh
+ssh sandbox.dock
+ssh sandbox.dock 'uname -a'
+ssh -N -L 127.0.0.1:8080:127.0.0.1:3000 sandbox.dock
+```
+
+The wildcard resolves new registrations on demand. It is local to OpenSSH,
+not DNS. The proxy uses the registered Codex portal and OpenSSH verifies
+the pinned host key from the same registry. The default user is `agent`;
+for another portal user specify `user@sandbox.dock`. Profile and browser
+registrations are unsupported. Forwarding depends on the remote SSH server.
+
+Native SSH opens the remote login environment, not Dock's checked working
+directory. Use `dock exec` for path and revision checks. External clients
+own their SSH connections independently of `dock stop`.
 
 ## Run in a worktree
 

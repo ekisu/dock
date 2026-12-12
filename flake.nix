@@ -13,10 +13,16 @@
             enable = lib.mkEnableOption "Dock for Codex Cloud";
             package = lib.mkPackageOption self.packages.${pkgs.stdenv.hostPlatform.system} "dock" { };
           } // lib.optionalAttrs home {
+            enableSSHIntegration = lib.mkEnableOption "an OpenSSH snippet at ~/.ssh/dock.conf for *.dock";
             enableOpenCodeSkill = lib.mkEnableOption "the Dock skill for OpenCode";
           };
           config = lib.mkIf cfg.enable (if home then {
             home.packages = [ cfg.package ];
+            home.file.".ssh/dock.conf" = lib.mkIf cfg.enableSSHIntegration {
+              source = pkgs.writeText "dock-ssh-config" (builtins.replaceStrings
+                [ "Command /usr/bin/env dock " ] [ "Command ${cfg.package}/bin/dock " ]
+                (builtins.readFile ./src/ssh_config));
+            };
             xdg.configFile."opencode/skills/dock/SKILL.md" = lib.mkIf cfg.enableOpenCodeSkill {
               source = "${cfg.package}/share/dock/SKILL.md";
             };

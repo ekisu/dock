@@ -91,11 +91,18 @@ enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Open an interactive remote shell
+    /// Open a remote shell or print the OpenSSH configuration for *.dock
     Ssh {
-        #[arg(value_parser=id)]
-        name: String,
+        #[arg(value_parser=id, required_unless_present="config")]
+        name: Option<String>,
+        /// Print a wildcard Host block to include in ~/.ssh/config
+        #[arg(long, conflicts_with = "name")]
+        config: bool,
     },
+    #[command(hide = true)]
+    Proxy { host: String },
+    #[command(hide = true)]
+    SshKey { host: String },
     /// Run a command with literal arguments and forward its exit status
     Exec {
         #[arg(value_parser=id)]
@@ -276,6 +283,10 @@ fn prompt_profile() -> Result<String> {
 fn dispatch(action: Action) -> Result<()> {
     if matches!(action, Action::Skill) {
         print!("{}", include_str!("../skills/dock/SKILL.md"));
+        return Ok(());
+    }
+    if matches!(action, Action::Ssh { config: true, .. }) {
+        print!("{}", include_str!("ssh_config"));
         return Ok(());
     }
     let dir = home()?;
@@ -461,7 +472,33 @@ fn dispatch(action: Action) -> Result<()> {
                 }
             }
         }
-        Action::Ssh { ref name }
+        Action::Proxy { ref host } | Action::SshKey { ref host } => {
+            let name = host.strip_suffix(".dock").context("expected NAME.dock")?;
+            let name = id(name).map_err(anyhow::Error::msg)?;
+            let portal = read(&file(&name))?
+                .and_then(|workspace| workspace.portal)
+                .context("*.dock requires a Codex portal workspace")?;
+            if matches!(action, Action::Proxy { .. }) {
+                bail!(
+                    "{}",
+                    std::process::Command::new(portal.codex)
+                        .args([
+                            "tcp-tunnel",
+                            "--environment-id",
+                            &portal.environment,
+                            "--port",
+                            "22"
+                        ])
+                        .exec()
+                );
+            }
+            println!("{} {}", host.to_ascii_lowercase(), portal.host_key);
+        }
+        Action::Ssh { name: None, .. } => unreachable!(),
+        Action::Ssh {
+            name: Some(ref name),
+            ..
+        }
         | Action::Push { ref name, .. }
         | Action::Pull { ref name, .. }
         | Action::Exec { ref name, .. }
