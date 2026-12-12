@@ -1,6 +1,7 @@
 mod auth;
 mod cloud;
 mod credentials;
+mod devenv;
 mod portal;
 mod run;
 mod ssh;
@@ -143,6 +144,15 @@ struct NewArgs {
     /// Run a local shell script remotely once before registering
     #[arg(long, alias = "setup",conflicts_with_all=["host","portal","source"])]
     setup_file: Option<PathBuf>,
+    /// Bootstrap a scratch workspace from a local devenv configuration directory
+    #[arg(long, value_name="DIR", conflicts_with_all=["host","portal","source","setup_file","cwd","revision"])]
+    devenv: Option<PathBuf>,
+    /// Personal devenv profile from DOCK_HOME/profiles (default: default.nix; none disables it)
+    #[arg(long, requires = "devenv", value_parser = id)]
+    machine: Option<String>,
+    /// Provision without starting the profile's processes
+    #[arg(long, requires = "devenv")]
+    no_up: bool,
     /// Read a prior setup chat by UUID instead of creating another one
     #[arg(long,conflicts_with_all=["host","portal","source"])]
     resume_setup: Option<String>,
@@ -334,6 +344,9 @@ fn dispatch(action: Action) -> Result<()> {
                 from,
                 empty,
                 setup_file,
+                devenv,
+                machine,
+                no_up,
                 resume_setup,
                 portal,
                 user,
@@ -347,8 +360,9 @@ fn dispatch(action: Action) -> Result<()> {
             // failed provisioning attempt as a same-named SSH profile.
             let provision = host.is_none() && portal.is_none() && source.is_none();
             let from = from.or_else(|| provision.then(|| "base".to_owned()));
-            let empty =
-                empty || (from.as_deref() == Some("base") && cwd.is_none() && revision.is_none());
+            let empty = empty
+                || devenv.is_some()
+                || (from.as_deref() == Some("base") && cwd.is_none() && revision.is_none());
             // Serialize registration so two creators cannot reuse the same master.
             let guard = fs::File::open(&dir)?;
             guard.lock()?;
@@ -362,6 +376,10 @@ fn dispatch(action: Action) -> Result<()> {
                 "--codex requires --from or --portal"
             );
             let setup = setup_file.map(fs::File::open).transpose()?;
+            let staged = devenv
+                .as_deref()
+                .map(|root| devenv::stage(root, &dir, machine.as_deref()))
+                .transpose()?;
             let portal = if let Some(template) = from {
                 ensure!(
                     empty || (cwd.is_some() && revision.is_some()),
@@ -403,11 +421,18 @@ fn dispatch(action: Action) -> Result<()> {
                 !conn.active(&w)?,
                 "an SSH master already exists for {name}; wait for its idle timeout"
             );
+            let mut processes = Vec::new();
             let register = || -> Result<()> {
                 if empty {
                     w.cwd = Some(conn.scratch(&w)?);
                 }
                 conn.connect(&w)?;
+                if let Some(staged) = staged {
+                    devenv::install(&conn, &w, staged)?;
+                    if !no_up {
+                        processes = devenv::auto_start(&conn, &w)?;
+                    }
+                }
                 if let Some(script) = setup {
                     ensure!(
                         conn.session(&w, Some(&["sh".into(), "-se".into()]))?
@@ -425,7 +450,11 @@ fn dispatch(action: Action) -> Result<()> {
                 conn.stop(&w)?;
                 return Err(err);
             }
+            drop(guard);
             eprintln!("Connected {name} via {}", w.host);
+            if !processes.is_empty() {
+                run::up(&dir, name, processes)?;
+            }
         }
         Action::Ls { json } => {
             let mut rows = vec![];

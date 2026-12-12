@@ -135,6 +135,27 @@ remote copy, then `dock pull NAME PATH DEST` to review/reconcile results.
 Jobs on one workspace share files; use separate worktrees for independent
 changes.
 
+### Provision with devenv (experimental)
+
+From a project with a self-contained `devenv.nix`:
+
+```sh
+dock new lab --devenv .
+dock exec lab -- ./dv shell -- pwd
+```
+
+Dock combines the project's optional `remote` profile with your personal
+`~/.config/dock/profiles/default.nix`. Use `--machine NAME` to select another
+profile, `--machine none` to skip yours, or `--no-up` to skip autostart.
+
+Provisioning uploads only `devenv.nix`, optional `devenv.yaml` and `devenv.lock`,
+the selected profile and Dock's helpers. Push sources separately. Shell hooks
+run remotely, so use trusted configurations. Credentials require an explicit
+[lease](#temporary-secrets).
+
+See the [devenv guide](examples/agent/README.md) for setup, OpenCode and
+custom credential consumers.
+
 ### Temporary secrets
 
 `dock credentials` reports the current Codex ChatGPT access token's usable time
@@ -165,8 +186,7 @@ and remove their own copies. Abrupt loss of the helper can delay cleanup;
 `run --with` instead sets `DOCK_SECRETS_DIR` to a private per-invocation
 directory containing `openai/`. Lifetime ends at command exit, cancellation
 or timeout. SSH stdin carries the grant, not interactive input. Plain `run`
-doesn't create a grant. Neither command installs or configures applications;
-existing OpenCode users now need a separate consumer.
+doesn't create a grant. The optional devenv module above provides a separate OpenCode consumer.
 
 Both forms expose the same files (directories 0700, files 0600):
 

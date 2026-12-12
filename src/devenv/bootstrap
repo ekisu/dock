@@ -1,0 +1,22 @@
+#!/bin/sh
+# Fresh scratch directory only. Keep the store outside the project tree.
+set -eu
+test "$(uname -m)" = x86_64
+command -v bwrap >/dev/null
+chmod +x dv
+root=$PWD
+store="$HOME/.local/share/dock/nix/${PWD##*/}"
+mkdir -p "$(dirname "$store")"
+mkdir -m 700 "$store"
+mv .dock/machine.nix "$store/machine.nix"
+cd "$store"
+curl -fsSL https://releases.nixos.org/nix/nix-2.28.5/nix-2.28.5-x86_64-linux.tar.xz -o nix.tar.xz
+echo '2b7e9fda8e17e2143c302a700908e86698c265b5862fc7e6b805942aceef6668  nix.tar.xz' | sha256sum -c -
+tar xf nix.tar.xz
+mv nix-2.28.5-x86_64-linux/store ./
+mkdir -p var/nix
+rm nix.tar.xz
+cd "$root"
+./dv --load-db < "$store/nix-2.28.5-x86_64-linux/.reginfo"
+./dv --install
+exec ./dv shell -- true

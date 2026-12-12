@@ -77,6 +77,22 @@ fn helper(action: &str, id: &str) -> Vec<String> {
         .into()
 }
 
+pub fn up(dir: &Path, name: String, processes: Vec<String>) -> Result<()> {
+    let mut command = vec!["./dv".into(), "up".into()];
+    command.extend(processes);
+    start(
+        dir,
+        Args {
+            workspace: Some(name),
+            with: None,
+            detach: true,
+            limit: None,
+            no_sync: false,
+            command,
+        },
+    )
+}
+
 pub fn start(dir: &Path, args: Args) -> Result<()> {
     let lease = args
         .with

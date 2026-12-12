@@ -2,6 +2,7 @@
 # Integration test: isolated SSH daemon, temporary host/user keys, no cloud access.
 set -euo pipefail
 python3 -IS "$(dirname "$0")/leases.py"
+python3 -IS "$(dirname "$0")/consumers.py"
 dock=${1:-target/debug/dock}
 tmp=$(mktemp -d)
 export DOCK_HOME="$tmp/dock" DOCK_SSH_CONFIG="$tmp/client"

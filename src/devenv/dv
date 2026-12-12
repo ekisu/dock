@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$(realpath "$0")")"
+store="$HOME/.local/share/dock/nix/${PWD##*/}"
+export NIX_SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+export NIX_CONFIG="experimental-features = nix-command flakes
+sandbox = false"
+case "${1:-}" in
+    --load-db) set -- nix-store --load-db ;;
+    --install) set -- nix build github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884#devenv --max-jobs 0 -o /nix/cli ;;
+    *) set -- /nix/cli/bin/devenv --no-tui --profile remote "$@" ;;
+esac
+exec bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib \
+    --symlink usr/lib64 /lib64 --ro-bind /etc /etc --dev-bind /dev /dev \
+    --proc /proc --bind /tmp /tmp --bind "$HOME" "$HOME" \
+    --bind /workspace /workspace --bind "$store" /nix \
+    --setenv PATH "/nix/store/dy9dfyyj5i7v31vm8b467lq00pi1fyw4-nix-2.28.5/bin:$PATH" "$@"
