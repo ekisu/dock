@@ -2,7 +2,7 @@
 name = "dock"
 version = "0.1.0"
 edition = "2024"
-description = "Run commands in Codex Cloud workspaces over SSH or Codex Web"
+description = "Run commands in Codex Cloud workspaces over SSH"
 repository = "https://github.com/ekisu/dock"
 publish = false
 

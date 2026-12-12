@@ -1,7 +1,8 @@
 mod auth;
-mod browser;
 mod cloud;
+mod credentials;
 mod portal;
+mod run;
 mod ssh;
 mod transfer;
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +32,23 @@ enum Provider {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Run in a worktree workspace, or choose an existing workspace with -w
+    Run(run::Args),
+    /// Inspect local credential availability without printing tokens
+    Credentials,
+    /// List remote jobs in the current or specified workspace
+    Jobs {
+        #[arg(short, long, value_parser=id)]
+        workspace: Option<String>,
+    },
+    /// Print a detached job's status
+    Status { job: String },
+    /// Print a detached job's output
+    Logs { job: String },
+    /// Follow a detached job and return its exit code
+    Attach { job: String },
+    /// Request termination of a detached job
+    Cancel { job: String },
     /// Print the bundled agent skill as Markdown
     Skill,
     /// Sign in to Codex Cloud and verify or create the private base template
@@ -106,26 +124,20 @@ struct NewArgs {
     /// Register an existing SSH profile instead of provisioning
     #[arg(long, value_parser=id)]
     host: Option<String>,
-    /// Codex Web chat URL (experimental, requires browse and an idle desktop)
-    #[arg(long, requires_all=["cwd","revision"], conflicts_with_all=["host","source"])]
-    browser: Option<String>,
     /// Provision from an SSH-enabled saved environment (default: base)
-    #[arg(long, value_parser=id, conflicts_with_all=["host","portal","browser","source"])]
+    #[arg(long, value_parser=id, conflicts_with_all=["host","portal","source"])]
     from: Option<String>,
     /// Work in a fresh private directory outside the template's Git checkout
-    #[arg(long,conflicts_with_all=["cwd","revision","web_setup","host","portal","browser","source"])]
+    #[arg(long,conflicts_with_all=["cwd","revision","host","portal","source"])]
     empty: bool,
     /// Run a local shell script remotely once before registering
-    #[arg(long, alias = "setup",conflicts_with_all=["host","browser","portal","source"])]
+    #[arg(long, alias = "setup",conflicts_with_all=["host","portal","source"])]
     setup_file: Option<PathBuf>,
-    /// Use the legacy Codex Web setup instead of the native Cloud client
-    #[arg(long, requires = "from")]
-    web_setup: bool,
     /// Read a prior setup chat by UUID instead of creating another one
-    #[arg(long,conflicts_with_all=["host","browser","portal","source"])]
+    #[arg(long,conflicts_with_all=["host","portal","source"])]
     resume_setup: Option<String>,
     /// Codex runtime ID with an SSH portal (experimental)
-    #[arg(long, requires_all=["cwd","revision","user","host_key"], conflicts_with_all=["host","browser","source"])]
+    #[arg(long, requires_all=["cwd","revision","user","host_key"], conflicts_with_all=["host","source"])]
     portal: Option<String>,
     /// Remote portal login name
     #[arg(long, requires = "portal")]
@@ -136,7 +148,7 @@ struct NewArgs {
     /// Codex CLI executable (defaults to Dock-local installation or PATH)
     #[arg(long)]
     codex: Option<String>,
-    /// Pin portal or browser commands to this full Git commit
+    /// Pin portal commands to this full Git commit
     #[arg(long)]
     revision: Option<String>,
     /// Remote working directory
@@ -164,13 +176,6 @@ fn absolute(s: &str) -> Result<String, String> {
     } else {
         Err("expected an absolute remote path".into())
     }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Registration {
-    Web { browser: browser::Browser },
-    Ssh(Workspace),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,34 +207,39 @@ fn home() -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn read(path: &Path) -> Result<Registration> {
+// Retired browser registrations may still be present in DOCK_HOME. They
+// can be forgotten explicitly but are never treated as SSH profiles.
+fn read(path: &Path) -> Result<Option<Workspace>> {
     let data =
         fs::read(path).with_context(|| format!("cannot read {}; see dock ls", path.display()))?;
-    let registration: Registration = serde_json::from_slice(&data)?;
-    if let Registration::Ssh(w) = &registration {
+    let w: Workspace = match serde_json::from_slice(&data) {
+        Ok(w) => w,
+        Err(err) => {
+            let value: serde_json::Value = serde_json::from_slice(&data)?;
+            if value.as_object().is_some_and(|obj| {
+                obj.len() == 1 && obj.get("browser").is_some_and(serde_json::Value::is_object)
+            }) {
+                return Ok(None);
+            }
+            return Err(err).with_context(|| format!("invalid workspace {}", path.display()));
+        }
+    };
+    ensure!(
+        id(&w.host).is_ok(),
+        "invalid SSH profile in {}",
+        path.display()
+    );
+    if let Some(p) = &w.portal {
         ensure!(
-            id(&w.host).is_ok(),
-            "invalid SSH profile in {}",
-            path.display()
-        );
-    }
-    if let Registration::Ssh(Workspace {
-        portal: Some(p),
-        host,
-        cwd,
-        source,
-    }) = &registration
-    {
-        ensure!(
-            host == portal::HOST
-                && cwd.as_deref().is_some_and(|p| p.starts_with('/'))
-                && source.is_none()
-                && (p.revision.is_some() || cwd.as_deref().is_some_and(ssh::is_scratch)),
+            w.host == portal::HOST
+                && w.cwd.as_deref().is_some_and(|p| p.starts_with('/'))
+                && w.source.is_none()
+                && (p.revision.is_some() || w.cwd.as_deref().is_some_and(ssh::is_scratch)),
             "invalid portal workspace"
         );
         p.validate()?;
     }
-    Ok(registration)
+    Ok(Some(w))
 }
 
 fn prompt_profile() -> Result<String> {
@@ -263,8 +273,7 @@ fn prompt_profile() -> Result<String> {
     }
 }
 
-fn run() -> Result<()> {
-    let action = Cli::parse().command;
+fn dispatch(action: Action) -> Result<()> {
     if matches!(action, Action::Skill) {
         print!("{}", include_str!("../skills/dock/SKILL.md"));
         return Ok(());
@@ -273,6 +282,13 @@ fn run() -> Result<()> {
     let file = |name: &str| dir.join(format!("{name}.json"));
     match action {
         Action::Skill => unreachable!(),
+        Action::Credentials => credentials::inspect()?,
+        Action::Run(args) => run::start(&dir, args)?,
+        Action::Jobs { workspace } => run::list(&dir, workspace)?,
+        Action::Status { job } => run::job(&dir, "status", &job)?,
+        Action::Logs { job } => run::job(&dir, "logs", &job)?,
+        Action::Attach { job } => run::job(&dir, "attach", &job)?,
+        Action::Cancel { job } => run::job(&dir, "cancel", &job)?,
         Action::Auth {
             provider: Provider::Codex,
             host,
@@ -300,12 +316,10 @@ fn run() -> Result<()> {
                 name,
                 provider: Provider::Codex,
                 host,
-                browser,
                 from,
                 empty,
                 setup_file,
                 resume_setup,
-                web_setup,
                 portal,
                 user,
                 host_key,
@@ -316,14 +330,10 @@ fn run() -> Result<()> {
             } = *args;
             // Select the template before any network request. Never retry a
             // failed provisioning attempt as a same-named SSH profile.
-            let provision =
-                host.is_none() && browser.is_none() && portal.is_none() && source.is_none();
+            let provision = host.is_none() && portal.is_none() && source.is_none();
             let from = from.or_else(|| provision.then(|| "base".to_owned()));
-            let empty = empty
-                || (from.as_deref() == Some("base")
-                    && cwd.is_none()
-                    && revision.is_none()
-                    && !web_setup);
+            let empty =
+                empty || (from.as_deref() == Some("base") && cwd.is_none() && revision.is_none());
             // Serialize registration so two creators cannot reuse the same master.
             let guard = fs::File::open(&dir)?;
             guard.lock()?;
@@ -336,19 +346,6 @@ fn run() -> Result<()> {
                 codex.is_none() || from.is_some() || portal.is_some(),
                 "--codex requires --from or --portal"
             );
-            if let Some(url) = browser {
-                let browser = browser::Browser {
-                    url,
-                    cwd: cwd.context("missing --cwd")?,
-                    revision: revision.context("missing --revision")?,
-                };
-                ensure!(browser.exec(&["pwd".into()])? == 0, "browser probe failed");
-                let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
-                serde_json::to_writer_pretty(tmp.as_file_mut(), &Registration::Web { browser })?;
-                tmp.persist_noclobber(path)?;
-                eprintln!("Registered {name} via Codex Web");
-                return Ok(());
-            }
             let setup = setup_file.map(fs::File::open).transpose()?;
             let portal = if let Some(template) = from {
                 ensure!(
@@ -360,7 +357,6 @@ fn run() -> Result<()> {
                     resume_setup.as_deref(),
                     codex.unwrap_or_else(portal::default_cli),
                     revision.map(|r| r.to_ascii_lowercase()),
-                    web_setup,
                 )?)
             } else if let Some(environment) = portal {
                 let p = portal::Portal {
@@ -373,10 +369,7 @@ fn run() -> Result<()> {
                 p.validate()?;
                 Some(p)
             } else {
-                ensure!(
-                    revision.is_none(),
-                    "--revision requires --from, --portal or --browser"
-                );
+                ensure!(revision.is_none(), "--revision requires --from or --portal");
                 None
             };
             let mut w = Workspace {
@@ -417,7 +410,7 @@ fn run() -> Result<()> {
                 conn.stop(&w)?;
                 return Err(err);
             }
-            println!("Connected {name} via {}", w.host);
+            eprintln!("Connected {name} via {}", w.host);
         }
         Action::Ls { json } => {
             let mut rows = vec![];
@@ -431,20 +424,14 @@ fn run() -> Result<()> {
                     .and_then(|x| x.to_str())
                     .context("invalid workspace filename")?;
                 ensure!(id(name).is_ok(), "invalid workspace name");
-                match read(&path)? {
-                    Registration::Ssh(w) => {
-                        let connected = ssh::Connection::new(&dir, name).active(&w)?;
-                        rows.push((
-                            name.to_string(),
-                            Some(w.host),
-                            connected,
-                            if w.portal.is_some() { "portal" } else { "ssh" },
-                        ));
-                    }
-                    Registration::Web { .. } => {
-                        rows.push((name.to_string(), None, false, "browser"))
-                    }
-                }
+                let Some(w) = read(&path)? else { continue };
+                let connected = ssh::Connection::new(&dir, name).active(&w)?;
+                rows.push((
+                    name.to_string(),
+                    w.host,
+                    connected,
+                    if w.portal.is_some() { "portal" } else { "ssh" },
+                ));
             }
             rows.sort();
             if json {
@@ -462,10 +449,6 @@ fn run() -> Result<()> {
             } else {
                 println!("NAME\tPROVIDER\tSSH PROFILE\tCONNECTION");
                 for (name, host, up, transport) in rows {
-                    let Some(host) = host else {
-                        println!("{name}\tcodex\t-\tbrowser (on demand)");
-                        continue;
-                    };
                     let host = if transport == "portal" {
                         "(portal)"
                     } else {
@@ -485,26 +468,14 @@ fn run() -> Result<()> {
         | Action::Stop { ref name }
         | Action::Rm { ref name } => {
             let path = file(name);
-            let w = match read(&path)? {
-                Registration::Ssh(w) => w,
-                Registration::Web { browser } => {
-                    match &action {
-                        Action::Exec { command, .. } => {
-                            let lock = fs::File::open(&dir)?;
-                            lock.try_lock()
-                                .context("another Dock operation is using the desktop")?;
-                            let code = browser.exec(command)?;
-                            io::stdout().flush()?;
-                            std::process::exit(code);
-                        }
-                        Action::Rm { .. } => fs::remove_file(path)?,
-                        Action::Stop { .. } => {
-                            eprintln!("Browser sessions close after each command.")
-                        }
-                        _ => bail!("browser workspaces support dock exec, not interactive SSH"),
-                    }
+            let Some(w) = read(&path)? else {
+                if matches!(action, Action::Rm { .. }) {
+                    fs::remove_file(path)?;
                     return Ok(());
                 }
+                bail!(
+                    "{name} uses a retired transport; run dock rm {name} and register an SSH workspace"
+                );
             };
             let conn = ssh::Connection::new(&dir, name);
             match &action {
@@ -546,7 +517,7 @@ fn run() -> Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    match dispatch(Cli::parse().command) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("dock: {e:#}");

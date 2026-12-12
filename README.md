@@ -75,6 +75,74 @@ template or publication is incomplete, resolve it in Codex Cloud and
 run `dock auth` again. The configuration API is internal, and account
 policies may restrict template creation or SSH.
 
+## Run in a worktree
+
+```sh
+dock run -- cargo test
+dock run --with openai -- opencode run "Explain this project"
+job=$(dock run -d --for 30m --with openai -- opencode run "Fix the failing tests")
+dock jobs
+dock status "$job"
+dock logs "$job"
+dock attach "$job"
+```
+
+From a Git checkout, `run` maps its canonical root path to a stable
+`wt-…` alias. The first use provisions a `base` scratch workspace (one Cloud
+turn). A branch switch reuses it, a different worktree gets a different
+workspace. Commands start at the remote root, including when invoked from
+a subdirectory. You can also use `dock run -w NAME -- COMMAND` to work in
+an **existing** SSH workspace without provisioning or syncing, including
+outside Git. `dock exec NAME -- COMMAND` remains the raw SSH path.
+
+Automatic sync hashes tracked and nonignored untracked regular files. Review
+that selection before running: it includes uncommitted work. There is no
+`.git` directory, symlink replication, or local fallback. Only changes since
+the last successful sync are sent, including deletions of previously synced
+files. Unchanged local files leave remote edits intact. If both sides
+changed the same file differently, sync stops rather than overwriting it;
+earlier files may already have transferred. Use `--no-sync` to inspect the
+remote copy, then `dock pull NAME PATH DEST` to review/reconcile results.
+Jobs on one workspace share files; use separate worktrees for independent
+changes.
+
+### Temporary OpenCode authorization (experimental)
+
+`dock credentials` checks the local Codex ChatGPT login and prints time
+remaining after a five-minute reserve. It does not refresh the session.
+Only an explicit `--with openai -- opencode run ...` sends that account ID
+and bearer access token over verified portal SSH via stdin. **Use only with
+trusted runtimes, projects and plugins.** The token retains its original
+permissions and expiry. `--for` limits the process, not the token. Dock
+never sends the refresh token, and does not persist the grant in job
+metadata, arguments or the project. OpenCode imports it into an isolated
+standalone home in remote `/dev/shm`, removed on normal exit, timeout or
+cancellation. Abrupt supervisor loss can prevent cleanup. A rejected or
+expired login requires a fresh run; there is no unattended renewal.
+The delegated command reserves stdin for authorization.
+
+Dock installs the checksum-pinned OpenCode 2.5.1 Linux x86_64 binary from
+npm on first use, retaining the runtime's proxy and certificate settings.
+The default delegated model is `openai/gpt-6.2-astra-fast`; specify another
+with `opencode run -m openai/MODEL ...`. The adapter uses OpenCode's
+Codex-compatible login format with an empty refresh field. This is
+version-dependent. No other executable receives the Codex grant.
+
+### Detached execution
+
+`--detach` (`-d`) prints a single `NAME:ID` after starting the process, not
+after a successful inference. `dock jobs [-w NAME]` lists remote jobs.
+`logs` reads merged output, `attach` follows it and returns the exit code
+(no interactive input), `cancel` requests process-group termination (130).
+`--for 30s|15m|2h` sets a runtime limit (124); an excessive authorization
+window fails before provisioning. Without it a delegated job uses the
+remaining authorization budget. Detached jobs have no stdin. Status and
+logs live under `~/.local/share/dock/jobs` on the VM until removed or the
+runtime disappears. They can contain sensitive program output. A failed
+SSH connection is not a failed job. `dock stop` disconnects SSH; it does
+not cancel detached jobs or guarantee Cloud runtime lifetime. Jobs and
+automatic sync require Python 3.9+ on Linux.
+
 ### Use a fresh directory without a Git checkout
 
 ```sh
@@ -150,9 +218,7 @@ tunnel without a model turn.
 Setup prints a thread UUID. If interrupted, repeat the original command
 with `--resume-setup <uuid>` to read the specified thread instead of
 starting a second runtime. This does not submit a new prompt. Check the
-thread before retrying a failed creation. No automatic web fallback occurs.
-For the previous browser-based setup explicitly pass `--web-setup` with
-`--from`; it needs the paired extension described below.
+thread before retrying a failed creation.
 
 `stop` closes Dock's SSH master and may interrupt attached commands.
 `rm` forgets the local registration. Neither deletes chats or shuts down
@@ -191,46 +257,13 @@ Use `--codex /absolute/path/to/codex` if needed. Dock stores the public
 pin and runtime metadata locally. It ignores SSH profiles, verifies the
 server key on connection and checks the Git root and HEAD before every
 command. This allows uncommitted edits. A mismatch or unavailable tunnel
-fails without retrying via the browser or running the command locally.
+fails without running the command locally.
 `exec` forwards stdin, stdout, stderr and status. `ssh` opens a shell.
 The connection stays available for 10 idle minutes. If the runtime is
 replaced or HEAD changes, `stop`, `rm` and register with verified new values.
 
-### Codex Web (experimental, no Codex Desktop or SSH)
-
-Pair the browse CLI with its [extension](https://chromewebstore.google.com/detail/mfnicocicmmlkpjnaffgihfjhdgjkdjg)
-in a Chrome profile signed in to ChatGPT. Pick an idle Codex Cloud chat with
-the **Desktop** panel enabled. Use the URL of that chat and the full Git
-commit you expect in the cloud checkout, not an unpublished local commit.
-
-```sh
-# From a local copy of the repository with an up-to-date origin/main:
-dock new spatula --browser "$CODEX_CHAT_URL" \
-  --cwd /workspace/spatula --revision "$(git rev-parse origin/main)"
-dock exec spatula -- pwd
-dock exec spatula -- git rev-parse HEAD
-```
-
-The registration probe and each command open a temporary browser tab,
-take control of the cloud desktop, use its visible terminal, then return
-control and close the tab. Keep the desktop idle during this operation.
-The browser handles login. Dock saves the chat URL, checkout path and Git
-revision locally; it does not read cookies or copy credentials.
-
-This is UI automation, not a Cloud API. It targets English controls,
-`https://chatgpt.com/local/<uuid>?hostId=local` chats and the default
-Linux desktop layout with Python 3. A one-shot terminal helper verifies
-the checkout root and HEAD before running the literal argument vector.
-Dock reads a checksummed hex transcript from the video frame, separating
-stdout, stderr and status. Commands and results are visible in the remote
-terminal. Do not pass secrets. No stdin, interactive shell or activation
-script in this mode. Limit: 20 seconds of command runtime, 1,000 bytes
-of request data and 1,500 bytes of combined output.
-
-If the desktop is unavailable Dock fails without running the command
-locally. A lost response or an exceeded output limit can occur **after**
-remote execution. Check the workspace before repeating a write. If the
-checkout advances, remove the registration and register its new revision.
+Registrations from the retired browser transport are omitted from `dock ls`.
+To reuse an old name, run `dock rm NAME` before registering an SSH workspace.
 
 ### OpenSSH profile (Codex Desktop)
 
@@ -283,8 +316,9 @@ without touching remote files or your SSH configuration.
 
 Dock stores workspace metadata in a private directory under
 the user's config directory (`~/.config/dock` on Linux). It delegates identity
-and host verification to OpenSSH. It does not store credentials, forward
-your agent or sync your local checkout.
+and host verification to OpenSSH. Workspace metadata contains no credentials.
+Dock disables SSH agent forwarding. See `dock run` above for worktree sync
+and temporary authorization.
 
 - `DOCK_HOME`: absolute private directory (mode 700) for metadata and sockets.
   Use a short path to fit Unix socket limits.
@@ -304,8 +338,3 @@ tests/ssh.sh
 The integration test uses a temporary loopback OpenSSH server with disposable
 keys and no provider account. It requires Bash, Python 3, `sshd` on `PATH`,
 `ssh-keygen` and an account allowed to log in via SSH.
-
-For a live check, set `DOCK_LIVE_WORKSPACE`, `DOCK_LIVE_CWD` and
-`DOCK_LIVE_REVISION` to a registered browser workspace, its expected
-checkout path and full Git SHA. Run `tests/web-live.sh` with the path
-to the Dock binary. This briefly takes control of the cloud desktop twice.

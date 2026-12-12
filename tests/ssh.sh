@@ -53,9 +53,16 @@ printf '%s\n' "ssh cloud; touch $tmp/unwanted" missing 'ssh cloud' |
 grep -q 'no SSH mapping for missing' "$tmp/prompt"
 [[ ! -e $tmp/unwanted ]]
 mkdir "$tmp/a b"
-echo 'export ACTIVATED=yes' >"$tmp/env"
+printf 'export ACTIVATED=yes HOME="%s"\n' "$tmp" >"$tmp/env"
 "$dock" new demo --provider codex --host cloud --cwd "$tmp/a b" --source "$tmp/env"
-"$dock" ls --json | grep '"connected":true'
+# Retired registrations must not block SSH workspaces or execute commands.
+printf '%s\n' '{"browser":{"url":"unused","cwd":"/tmp","revision":"unused"}}' >"$DOCK_HOME/old.json"
+"$dock" ls --json | python3 -c 'import json,sys; [w] = json.load(sys.stdin); assert w["name"] == "demo" and w["connected"]'
+if "$dock" exec old -- touch "$tmp/unwanted" 2>"$tmp/retired"; then exit 1; fi
+grep -q 'dock rm old' "$tmp/retired"
+[[ -f "$DOCK_HOME/old.json" && ! -e "$tmp/unwanted" ]]
+"$dock" rm old
+[[ ! -e "$DOCK_HOME/old.json" ]]
 if "$dock" new demo --host other; then exit 1; fi
 arg=$'x\\y\n'\''$(exit 9); echo nope'
 [[ $("$dock" exec demo -- printf %s "$arg") == "$arg" ]]
@@ -88,6 +95,43 @@ if "$dock" pull demo 'missing' "$tmp/missing-download"; then exit 1; fi
 rc=0
 "$dock" exec demo -- sh -c 'echo oops >&2; exit 42' 2>"$tmp/stderr" || rc=$?
 [[ $rc == 42 && $(cat "$tmp/stderr") == oops ]]
+# Exercise the same delta stream used by implicit worktree runs.
+helper="$(dirname "$0")/../src/transfer.py"
+mkdir "$tmp/mirror"
+sync_files() {
+    python3 -IS "$helper" sync "$tmp/source" "$tmp/old" "$tmp/new" |
+        python3 -IS "$helper" merge "$tmp/mirror" && mv "$tmp/new" "$tmp/old"
+}
+sync_files
+cmp "$tmp/source/tracked" "$tmp/mirror/tracked"
+[[ ! -e $tmp/mirror/ignored && ! -e $tmp/mirror/link ]]
+echo remote > "$tmp/mirror/tracked"
+rm "$tmp/source/sub dir/bin"
+echo new > "$tmp/source/new"
+sync_files
+[[ ! -e "$tmp/mirror/sub dir/bin" && $(cat "$tmp/mirror/new") == new ]]
+[[ $(cat "$tmp/mirror/tracked") == remote ]]
+echo conflict > "$tmp/source/tracked"
+if sync_files; then exit 1; fi
+[[ $(cat "$tmp/mirror/tracked") == remote ]]
+# A job must outlive its SSH channel, including failure status and literal args.
+[[ $(printf text | "$dock" run -w demo -- cat) == text ]]
+job=$("$dock" run -w demo -d -- sh -c 'sleep 1; printf %s "$1"; exit 42' _ "$arg")
+"$dock" stop demo
+rc=0
+out=$("$dock" attach "$job") || rc=$?
+[[ "$rc" == 42 && "$out" == "$arg" ]]
+[[ $("$dock" status "$job") == 'failed 42' ]]
+[[ $("$dock" logs "$job") == "$arg" ]]
+"$dock" jobs -w demo | grep -F "$job"
+cancel=$("$dock" run -w demo -d -- sleep 60)
+"$dock" cancel "$cancel"
+rc=0
+"$dock" attach "$cancel" || rc=$?
+[[ $rc == 130 ]]
+rc=0
+"$dock" run -w demo --for 1s -- sleep 60 || rc=$?
+[[ $rc == 124 ]]
 "$dock" stop demo
 "$dock" ls --json | grep '"connected":false'
 "$dock" exec demo -- true

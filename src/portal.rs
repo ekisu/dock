@@ -109,7 +109,6 @@ pub fn provision(
     resume: Option<&str>,
     codex: String,
     revision: Option<String>,
-    web: bool,
 ) -> Result<Portal> {
     ensure!(
         revision
@@ -127,16 +126,7 @@ pub fn provision(
         "run codex login first"
     );
 
-    if web {
-        crate::browser::provision(
-            template,
-            resume,
-            codex,
-            revision.context("missing --revision")?,
-        )
-    } else {
-        crate::cloud::provision(template, resume, codex, revision)
-    }
+    crate::cloud::provision(template, resume, codex, revision)
 }
 
 pub fn check_cli(codex: &str) -> Result<()> {
