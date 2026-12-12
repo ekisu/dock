@@ -1,4 +1,4 @@
-//! Resolve the local Codex grant independently of the OpenCode adapter.
+//! Resolve the local Codex grant.
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,8 +43,8 @@ pub fn openai() -> Result<Lease> {
 pub fn inspect() -> Result<()> {
     let lease = openai()?;
     let remaining = lease.expires.saturating_sub(now()? + RESERVE);
-    println!("PROVIDER\tSOURCE\tTARGET\tUSABLE SECONDS");
-    println!("openai\tcodex\topencode\t{remaining}");
+    println!("PROVIDER\tSOURCE\tUSABLE SECONDS");
+    println!("openai\tcodex\t{remaining}");
     Ok(())
 }
 

@@ -109,8 +109,7 @@ own their SSH connections independently of `dock stop`.
 
 ```sh
 dock run -- cargo test
-dock run --with openai -- opencode run "Explain this project"
-job=$(dock run -d --for 30m --with openai -- opencode run "Fix the failing tests")
+job=$(dock run -d --for 30m -- cargo test)
 dock jobs
 dock status "$job"
 dock logs "$job"
@@ -136,27 +135,46 @@ remote copy, then `dock pull NAME PATH DEST` to review/reconcile results.
 Jobs on one workspace share files; use separate worktrees for independent
 changes.
 
-### Temporary OpenCode authorization (experimental)
+### Temporary secrets
 
-`dock credentials` checks the local Codex ChatGPT login and prints time
-remaining after a five-minute reserve. It does not refresh the session.
-Only an explicit `--with openai -- opencode run ...` sends that account ID
-and bearer access token over verified portal SSH via stdin. **Use only with
-trusted runtimes, projects and plugins.** The token retains its original
-permissions and expiry. `--for` limits the process, not the token. Dock
-never sends the refresh token, and does not persist the grant in job
-metadata, arguments or the project. OpenCode imports it into an isolated
-standalone home in remote `/dev/shm`, removed on normal exit, timeout or
-cancellation. Abrupt supervisor loss can prevent cleanup. A rejected or
-expired login requires a fresh run; there is no unattended renewal.
-The delegated command reserves stdin for authorization.
+`dock credentials` reports the current Codex ChatGPT access token's usable time
+after a five-minute reserve. It never prints the token or refreshes the login.
+Only delegate to a trusted Codex portal VM and trusted code. All processes as
+the remote user can read the files. Neither a short lease nor removing a file
+invalidates a copied token or narrows its original permissions.
 
-Dock installs the checksum-pinned OpenCode 2.5.1 Linux x86_64 binary from
-npm on first use, retaining the runtime's proxy and certificate settings.
-The default delegated model is `openai/gpt-6.2-astra-fast`; specify another
-with `opencode run -m openai/MODEL ...`. The adapter uses OpenCode's
-Codex-compatible login format with an empty refresh field. This is
-version-dependent. No other executable receives the Codex grant.
+```sh
+dock lease grant sandbox openai --for 1h
+dock lease ls sandbox --json
+dock lease renew sandbox openai --for 30m
+dock lease revoke sandbox openai
+
+# One invocation, independent of workspace grants
+dock run -w sandbox --with openai --for 5m -- ./my-consumer
+```
+
+The first form publishes a workspace lease at
+`/dev/shm/dock-<uid>/workspace/openai` (shared by aliases for the same VM
+and Unix user). Grant rejects duplicates. Renew replaces the active generation
+atomically using the current local login. A detached remote helper removes
+expired files even after SSH disconnects. Revoke is idempotent. Consumers
+should resolve the generation once, retry on replacement, observe expiry
+and remove their own copies. Abrupt loss of the helper can delay cleanup;
+`lease ls` also removes expired entries. No background login renewal.
+
+`run --with` instead sets `DOCK_SECRETS_DIR` to a private per-invocation
+directory containing `openai/`. Lifetime ends at command exit, cancellation
+or timeout. SSH stdin carries the grant, not interactive input. Plain `run`
+doesn't create a grant. Neither command installs or configures applications;
+existing OpenCode users now need a separate consumer.
+
+Both forms expose the same files (directories 0700, files 0600):
+
+- `metadata.json`: `version` (1), `provider`, `scope` (`workspace` or `job`)
+  and `expiresAt` (Unix seconds, UTC).
+- `secret`: provider-specific JSON. For `openai`, `access` is the bearer token,
+  `account` the ChatGPT account ID, and `expires` the original token expiry
+  in Unix seconds. No refresh token. Never log this file or put it in argv.
 
 ### Detached execution
 

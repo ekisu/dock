@@ -10,7 +10,7 @@ use std::{
 use uuid::Uuid;
 
 #[derive(Clone, Copy, ValueEnum)]
-enum Integration {
+pub enum Integration {
     Openai,
 }
 
@@ -19,7 +19,7 @@ pub struct Args {
     /// Existing workspace; skips automatic provisioning and sync
     #[arg(short,long,value_parser=id)]
     workspace: Option<String>,
-    /// Explicitly send a temporary Codex access token to OpenCode on a trusted portal
+    /// Explicitly send a temporary Codex access token to the command on a trusted portal
     #[arg(long)]
     with: Option<Integration>,
     /// Run independently and print a job ID
@@ -78,20 +78,6 @@ fn helper(action: &str, id: &str) -> Vec<String> {
 }
 
 pub fn start(dir: &Path, args: Args) -> Result<()> {
-    let opencode = args.command[0] == "opencode";
-    if args.with.is_some() {
-        ensure!(
-            opencode && args.command.get(1).is_some_and(|c| c == "run"),
-            "--with openai requires opencode run"
-        );
-        ensure!(
-            !args
-                .command
-                .iter()
-                .any(|s| s == "--server" || s.starts_with("--server=")),
-            "cannot delegate to another OpenCode server"
-        );
-    }
     let lease = args
         .with
         .map(|Integration::Openai| credentials::openai())
@@ -122,7 +108,7 @@ pub fn start(dir: &Path, args: Args) -> Result<()> {
             transfer::sync(&conn, &w, &root, dir, &name)?;
         }
     }
-    if !args.detach && !opencode && args.limit.is_none() {
+    if !args.detach && lease.is_none() && args.limit.is_none() {
         bail!("{}", conn.session(&w, Some(&args.command))?.exec());
     }
     let job = format!("{name}:{}", Uuid::new_v4().simple());
@@ -131,7 +117,10 @@ pub fn start(dir: &Path, args: Args) -> Result<()> {
     argv.push(limit.unwrap_or(0).to_string());
     argv.push(if lease.is_some() { "openai" } else { "none" }.into());
     argv.extend(args.command);
-    let mut ssh = conn.session(&w, Some(&argv))?;
+    execute(conn.session(&w, Some(&argv))?, lease, args.detach)
+}
+
+fn execute(mut ssh: Command, lease: Option<credentials::Lease>, detach: bool) -> Result<()> {
     if let Some(grant) = lease {
         let mut child = ssh.stdin(Stdio::piped()).spawn()?;
         let mut input = child.stdin.take().context("missing SSH input")?;
@@ -141,7 +130,7 @@ pub fn start(dir: &Path, args: Args) -> Result<()> {
         sent.context("could not deliver authorization")?;
         std::process::exit(status.code().unwrap_or(255));
     }
-    if args.detach {
+    if detach {
         ssh.stdin(Stdio::null());
     }
     bail!("{}", ssh.exec())
@@ -164,4 +153,68 @@ pub fn job(dir: &Path, action: &str, job: &str) -> Result<()> {
     );
     let (conn, w) = workspace(dir, name)?;
     bail!("{}", conn.session(&w, Some(&helper(action, job)))?.exec())
+}
+
+#[derive(clap::Args)]
+pub struct Grant {
+    #[arg(value_parser=id)]
+    name: String,
+    provider: Integration,
+    /// Lease lifetime (e.g. 30s, 15m or 2h)
+    #[arg(long="for",value_parser=duration)]
+    limit: Option<u64>,
+}
+
+#[derive(clap::Subcommand)]
+pub enum LeaseAction {
+    /// Create a workspace lease
+    Grant(Grant),
+    /// Replace an active lease using the current local login
+    Renew(Grant),
+    /// Remove a managed secret (does not invalidate copies)
+    Revoke {
+        #[arg(value_parser=id)]
+        name: String,
+        provider: Integration,
+    },
+    /// List active workspace leases, without secret values
+    Ls {
+        #[arg(value_parser=id)]
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+pub fn lease(dir: &Path, action: LeaseAction) -> Result<()> {
+    use LeaseAction::*;
+    let (name, operation) = match &action {
+        Grant(g) => (&g.name, "grant"),
+        Renew(g) => (&g.name, "renew"),
+        Revoke { name, .. } => (name, "revoke"),
+        Ls { name, .. } => (name, "ls"),
+    };
+    let (conn, mut w) = workspace(dir, name)?;
+    ensure!(w.portal.is_some(), "leases require a verified Codex portal");
+    // A checkout may have moved since grant. Revocation must still work.
+    w.cwd = None;
+    let mut argv = helper("lease", operation);
+    let mut lease = None;
+    match action {
+        Grant(g) | Renew(g) => {
+            let grant = match g.provider {
+                Integration::Openai => credentials::openai()?,
+            };
+            let seconds = credentials::budget(Some(&grant), g.limit, credentials::now()?)?
+                .context("missing lease budget")?;
+            argv.extend(["openai".into(), seconds.to_string()]);
+            lease = Some(grant);
+        }
+        Revoke {
+            provider: Integration::Openai,
+            ..
+        } => argv.push("openai".into()),
+        Ls { json, .. } => argv.push(if json { "json" } else { "text" }.into()),
+    }
+    execute(conn.session(&w, Some(&argv))?, lease, false)
 }

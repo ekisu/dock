@@ -1,15 +1,15 @@
 ---
 name: dock
-description: Use Dock for remote OpenCode tasks, detached jobs, command offload, builds, tests and hill climbs in Codex Cloud, workspace provisioning and file transfers.
+description: Use Dock for temporary workspace leases, detached jobs, command offload, builds, tests and hill climbs in Codex Cloud, workspace provisioning and file transfers.
 ---
 
 Start with `dock ls --json`. Reuse an alias only when it matches the requested target. Check `dock exec NAME -- pwd` and, for a checkout, `dock exec NAME -- git rev-parse HEAD` against the intended path and revision. A saved template is not a running workspace.
 
-## Remote OpenCode
+## Temporary authorization
 
-When the user requests remote OpenCode with their OpenAI account, or has configured it as their default, use Dock's built-in delegation automatically on a trusted Codex portal and project. Check `dock credentials`, then run `dock run -w NAME --with openai -- opencode run "TASK"`. No separate confirmation is needed for each run. Respect requests for a different provider or no delegation. Omit `--with` for ordinary command offload.
+Use only on a trusted portal VM when the user requests delegation. Check `dock credentials` first. For a single consumer use `dock run -w NAME --with openai --for 15m -- COMMAND`; the command must understand `$DOCK_SECRETS_DIR/openai`. For a persistent consumer use `dock lease grant NAME openai --for 1h`, inspect with `dock lease ls NAME --json`, and renew or revoke with `dock lease renew NAME openai --for 1h` or `dock lease revoke NAME openai`. Workspace leases are shared by the remote Unix user. Consumers must handle expiry and remove their copies. Never display secret contents or upload login files. Use plain `dock run` for ordinary work.
 
-Dock sends the current access token and account ID over verified SSH to an isolated OpenCode process. The token retains its original permissions and expiry. Use only this built-in path: never read, print, paste, or manually upload secrets, refresh tokens or login files. If the login is unavailable or rejected, report the error and have the user renew it locally.
+## Running commands
 
 Use `-w NAME` for an existing workspace without syncing. For the current Git worktree, omit `-w NAME` after reviewing tracked and nonignored untracked files for secrets. This provisions a scratch workspace on first use (one Cloud turn) and incrementally syncs local changes, including deletions. Resolve conflicts before retrying.
 

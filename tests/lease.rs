@@ -51,12 +51,7 @@ exit 23
         String::from_utf8_lossy(&check.stderr)
     );
     assert!(!String::from_utf8_lossy(&check.stdout).contains(token));
-    let reject = run(&["run", "-w", "demo", "--with", "openai", "--", "cat"]);
-    assert!(!reject.status.success());
-    assert!(!dir.join("args").exists());
-    let out = run(&[
-        "run", "-w", "demo", "--with", "openai", "--", "opencode", "run", "hello",
-    ]);
+    let out = run(&["run", "-w", "demo", "--with", "openai", "--", "my-consumer"]);
     assert_eq!(
         out.status.code(),
         Some(23),
@@ -71,4 +66,24 @@ exit 23
         grant,
         serde_json::json!({"account":"sample","access":token,"expires":4102444800u64})
     );
+
+    let out = run(&["lease", "grant", "demo", "openai", "--for", "5m"]);
+    assert_eq!(out.status.code(), Some(23));
+    assert!(
+        !fs::read_to_string(dir.join("args"))
+            .unwrap()
+            .contains(token)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("input")).unwrap()).unwrap(),
+        grant
+    );
+    fs::write(dir.join("profile.json"), r#"{"host":"localhost"}"#).unwrap();
+    fs::remove_file(dir.join("args")).unwrap();
+    assert!(
+        !run(&["lease", "grant", "profile", "openai"])
+            .status
+            .success()
+    );
+    assert!(!dir.join("args").exists());
 }

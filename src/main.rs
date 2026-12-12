@@ -34,6 +34,9 @@ enum Provider {
 enum Action {
     /// Run in a worktree workspace, or choose an existing workspace with -w
     Run(run::Args),
+    /// Manage temporary authorizations on a trusted portal workspace
+    #[command(subcommand)]
+    Lease(run::LeaseAction),
     /// Inspect local credential availability without printing tokens
     Credentials,
     /// List remote jobs in the current or specified workspace
@@ -293,6 +296,7 @@ fn dispatch(action: Action) -> Result<()> {
     let file = |name: &str| dir.join(format!("{name}.json"));
     match action {
         Action::Skill => unreachable!(),
+        Action::Lease(action) => run::lease(&dir, action)?,
         Action::Credentials => credentials::inspect()?,
         Action::Run(args) => run::start(&dir, args)?,
         Action::Jobs { workspace } => run::list(&dir, workspace)?,
