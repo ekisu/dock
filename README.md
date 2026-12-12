@@ -7,6 +7,45 @@ manual SSH profile or local execution fallback is needed for this flow.
 
 ## Quick start
 
+### Nix (x86_64-linux)
+
+```sh
+nix run github:ekisu/dock -- auth
+nix run github:ekisu/dock -- skill
+```
+
+The flake wraps Dock with a pinned Codex CLI, OpenSSH, Git and Python.
+Add `inputs.dock.url = "github:ekisu/dock";` to your flake. In a Home
+Manager module with `inputs` in scope:
+
+```nix
+{
+  imports = [ inputs.dock.homeManagerModules.default ];
+  programs.dock = {
+    enable = true;
+    enableOpenCodeSkill = true; # optional
+  };
+}
+```
+
+For a system-wide installation import `inputs.dock.nixosModules.default`
+and set `programs.dock.enable = true;` instead. The skill option is
+per-user. For other clients, save `dock skill` as `dock/SKILL.md` under
+their skills directory. The embedded text comes from [SKILL.md](skills/dock/SKILL.md).
+
+GitHub Actions builds and tests each PR and push to main. After SSH tests
+pass on main, CI publishes the Rust output to the optional public cache.
+The wrapper and pinned CLI are assembled locally. To opt in on NixOS:
+
+```nix
+nix.settings = {
+  substituters = [ "https://ekisu-dock.cachix.org" ];
+  trusted-public-keys = [ "ekisu-dock.cachix.org-1:ikXY8oq1IT3TrzLJ/+8KEXl2KVtAlfzhAX+GJrHJOXE=" ];
+};
+```
+
+### From source
+
 Install a recent Rust toolchain, OpenSSH and Codex CLI (tested with
 `@openai/codex@0.177.3`). Linux builds also need `pkg-config`, OpenSSL
 development files and a C/C++ build toolchain. Use the lockfile: the

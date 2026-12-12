@@ -31,6 +31,8 @@ enum Provider {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Print the bundled agent skill as Markdown
+    Skill,
     /// Sign in to Codex Cloud and verify or create the private base template
     Auth {
         #[arg(default_value = "codex")]
@@ -263,9 +265,14 @@ fn prompt_profile() -> Result<String> {
 
 fn run() -> Result<()> {
     let action = Cli::parse().command;
+    if matches!(action, Action::Skill) {
+        print!("{}", include_str!("../skills/dock/SKILL.md"));
+        return Ok(());
+    }
     let dir = home()?;
     let file = |name: &str| dir.join(format!("{name}.json"));
     match action {
+        Action::Skill => unreachable!(),
         Action::Auth {
             provider: Provider::Codex,
             host,

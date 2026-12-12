@@ -1,0 +1,43 @@
+name: Dock
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
+      - run: cargo fmt --all --check
+      - name: Build and test pinned package
+        run: |
+          nix flake check --no-build
+          nix build -L
+          result/bin/dock skill | cmp - skills/dock/SKILL.md
+      - name: Verify SSH transport with a temporary local daemon
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssh-server
+          sudo mkdir -p /run/sshd
+          tests/ssh.sh "$PWD/result/bin/dock"
+      - name: Publish tested Rust output to Cachix
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'ekisu/dock'
+        env:
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          rev=$(jq -r .nodes.nixpkgs.locked.rev flake.lock)
+          out=$(nix build .#unwrapped --no-link --print-out-paths)
+          nix shell "github:nixos/nixpkgs/$rev#cachix" -c cachix push ekisu-dock "$out"
