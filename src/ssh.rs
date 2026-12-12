@@ -7,9 +7,11 @@ use std::{
 
 pub const SETUP: &str = "1. Open a running cloud chat in Codex Desktop with SSH enabled.\n2. Choose SSH → Set up SSH, name the profile, then select Create and copy command.";
 
-fn ssh() -> Command {
+fn ssh(portal: bool) -> Command {
     let mut cmd = Command::new("ssh");
-    if let Some(path) = std::env::var_os("DOCK_SSH_CONFIG") {
+    if portal {
+        cmd.args(["-F", "/dev/null"]);
+    } else if let Some(path) = std::env::var_os("DOCK_SSH_CONFIG") {
         cmd.arg("-F").arg(path);
     }
     cmd.args([
@@ -22,7 +24,7 @@ fn ssh() -> Command {
 }
 
 fn configured(host: &str) -> Result<()> {
-    let out = ssh()
+    let out = ssh(false)
         .args(["-G", "-T", host])
         .output()
         .context("install OpenSSH client")?;
@@ -43,7 +45,7 @@ fn configured(host: &str) -> Result<()> {
 pub fn verify(host: &str) -> Result<()> {
     configured(host)?;
     ensure!(
-        ssh()
+        ssh(false)
             .args(["-S", "none", "-nT", host, "true"])
             .status()?
             .success(),
@@ -62,13 +64,25 @@ fn remote(w: &Workspace, args: Option<&[String]>) -> String {
         parts.push(format!(". {}", quote(path)))
     }
     if let Some(path) = &w.cwd {
-        parts.push(format!("cd {}", quote(path)))
+        parts.push(format!("cd {}", quote(path)));
+        if let Some(revision) = w.portal.as_ref().and_then(|p| p.revision.as_ref()) {
+            let expected = quote(&format!("{}\n{}", path, revision));
+            parts.push(format!(r#"{{ actual=$(git rev-parse --show-toplevel HEAD) && test "$actual" = {expected} || {{ echo 'dock: checkout root or revision mismatch' >&2; exit 1; }}; }}"#));
+        } else if w.portal.is_some() {
+            parts.push(format!(r#"{{ test "$(pwd -P)" = {} || {{ echo 'dock: workspace path mismatch' >&2; exit 1; }}; }}"#,quote(path)));
+        }
     }
     parts.push(match args {
         Some(args) => args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "),
         None => "exec \"${SHELL:-/bin/sh}\" -i".to_string(),
     });
     parts.join(" && ")
+}
+
+pub fn is_scratch(path: &str) -> bool {
+    path.strip_prefix("/workspace/dock.").is_some_and(|suffix| {
+        suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
 }
 
 pub struct Connection {
@@ -81,8 +95,8 @@ impl Connection {
         }
     }
 
-    fn base(&self) -> Command {
-        let mut cmd = ssh();
+    fn base(&self, w: &Workspace) -> Command {
+        let mut cmd = ssh(w.portal.is_some());
         cmd.arg("-S").arg(&self.socket);
         cmd
     }
@@ -92,7 +106,7 @@ impl Connection {
             return Ok(false);
         }
         Ok(self
-            .base()
+            .base(w)
             .args(["-O", "check", &w.host])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -103,7 +117,7 @@ impl Connection {
     pub fn stop(&self, w: &Workspace) -> Result<()> {
         if self.active(w)? {
             ensure!(
-                self.base()
+                self.base(w)
                     .args(["-O", "exit", &w.host])
                     .status()?
                     .success(),
@@ -111,6 +125,27 @@ impl Connection {
             );
         }
         Ok(())
+    }
+
+    pub fn scratch(&self, w: &Workspace) -> Result<String> {
+        let out = self
+            .session(
+                w,
+                Some(&[
+                    "mktemp".into(),
+                    "-d".into(),
+                    "/workspace/dock.XXXXXXXXXXXX".into(),
+                ]),
+            )?
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "cannot create private remote workspace"
+        );
+        let path = String::from_utf8(out.stdout)?;
+        let path = path.trim_end();
+        ensure!(is_scratch(path), "unexpected remote workspace path");
+        Ok(path.into())
     }
 
     pub fn connect(&self, w: &Workspace) -> Result<()> {
@@ -125,6 +160,10 @@ impl Connection {
             .status()?;
         if !result.success() || !self.active(w)? {
             self.stop(w)?;
+            ensure!(
+                w.portal.is_none(),
+                "portal connection failed; check codex login status, runtime, host key and checkout"
+            );
             anyhow::bail!(
                 "cannot open SSH master; check profile, remote paths and multiplexing support. {SETUP}"
             );
@@ -133,10 +172,12 @@ impl Connection {
     }
 
     pub fn session(&self, w: &Workspace, args: Option<&[String]>) -> Result<Command> {
-        if !self.active(w)? {
+        let mut cmd = self.base(w);
+        if let Some(portal) = &w.portal {
+            portal.configure(&mut cmd);
+        } else if !self.active(w)? {
             configured(&w.host)?;
         }
-        let mut cmd = self.base();
         cmd.args([
             "-oControlMaster=auto",
             "-oControlPersist=600",

@@ -46,10 +46,10 @@ for _ in {1..100}; do
 done
 [[ -f $tmp/pid ]] || { cat "$tmp/log"; exit 1; }
 "$dock" auth codex --host cloud || { cat "$tmp/log"; exit 1; }
-if "$dock" auth </dev/null 2>"$tmp/empty"; then exit 1; fi
+if "$dock" auth --profile </dev/null 2>"$tmp/empty"; then exit 1; fi
 grep -q 'dock auth --host NAME' "$tmp/empty"
 printf '%s\n' "ssh cloud; touch $tmp/unwanted" missing 'ssh cloud' |
-    "$dock" auth 2>"$tmp/prompt" | grep -q 'Authenticated via cloud'
+    "$dock" auth --profile 2>"$tmp/prompt" | grep -q 'Authenticated via cloud'
 grep -q 'no SSH mapping for missing' "$tmp/prompt"
 [[ ! -e $tmp/unwanted ]]
 mkdir "$tmp/a b"
@@ -61,6 +61,30 @@ arg=$'x\\y\n'\''$(exit 9); echo nope'
 [[ $("$dock" exec demo -- printf %s "$arg") == "$arg" ]]
 [[ $("$dock" exec demo -- sh -c 'echo "$ACTIVATED:$PWD"') == "yes:$tmp/a b" ]]
 [[ $(echo stream | "$dock" exec demo -- cat) == stream ]]
+# Push honours ignore rules without dropping uncommitted files. Pull is literal.
+mkdir -p "$tmp/source/sub dir"
+git init -q "$tmp/source"
+printf 'ignored\n' >"$tmp/source/.gitignore"
+printf 'local\n' >"$tmp/source/ignored"
+printf 'tracked\n' >"$tmp/source/tracked"
+git -C "$tmp/source" add tracked
+echo 'uncommitted' >>"$tmp/source/tracked"
+head -c 262144 /dev/urandom >"$tmp/source/sub dir/bin"
+chmod +x "$tmp/source/sub dir/bin"
+ln -s "$tmp/user" "$tmp/source/link"
+"$dock" push demo "$tmp/source" --to "remote data"
+dest="$tmp/a b/remote data"
+[[ ! -e "$dest/.git" && ! -e "$dest/ignored" && ! -L "$dest/link" ]]
+"$dock" pull demo 'remote data' "$tmp/recovered"
+cmp "$tmp/source/sub dir/bin" "$tmp/recovered/sub dir/bin"
+cmp "$tmp/source/tracked" "$tmp/recovered/tracked"
+[[ -x "$tmp/recovered/sub dir/bin" ]]
+"$dock" push demo "$tmp/source/tracked" 'literal $PATH'
+"$dock" pull demo 'literal $PATH' "$tmp/single"
+cmp "$tmp/source/tracked" "$tmp/single"
+ln -s "$tmp/single" "$tmp/symlink"
+if "$dock" pull demo 'literal $PATH' "$tmp/symlink"; then exit 1; fi
+if "$dock" pull demo 'missing' "$tmp/missing-download"; then exit 1; fi
 rc=0
 "$dock" exec demo -- sh -c 'echo oops >&2; exit 42' 2>"$tmp/stderr" || rc=$?
 [[ $rc == 42 && $(cat "$tmp/stderr") == oops ]]

@@ -2,7 +2,7 @@
 name = "dock"
 version = "0.1.0"
 edition = "2024"
-description = "Run commands in Codex Cloud workspaces over SSH"
+description = "Run commands in Codex Cloud workspaces over SSH or Codex Web"
 repository = "https://github.com/ekisu/dock"
 publish = false
 
@@ -13,3 +13,16 @@ dirs = "6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+hex = "0.4"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "time", "process", "io-util"] }
+uuid = { version = "1", features = ["v4"] }
+# OpenAI's native Cloud client and login, pinned to rust-v0.177.3.
+codex-login = { git = "https://github.com/openai/codex", rev = "58a34cdec07973026e933ce8ee6d436df11d22b9" }
+codex-cloud-client = { git = "https://github.com/openai/codex", rev = "58a34cdec07973026e933ce8ee6d436df11d22b9" }
+codex-http-client = { git = "https://github.com/openai/codex", rev = "58a34cdec07973026e933ce8ee6d436df11d22b9" }
+
+# Same websocket forks as the pinned Codex workspace.
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
