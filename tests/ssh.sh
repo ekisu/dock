@@ -43,13 +43,21 @@ Host cloud
     UserKnownHostsFile $tmp/known
     StrictHostKeyChecking yes
 CFG
-"$(command -v sshd)" -D -e -f "$tmp/server" 2>"$tmp/log" &
-pid=$!
-for _ in {1..100}; do
-    [[ -f $tmp/pid ]] && break
-    sleep .03
-done
-[[ -f $tmp/pid ]] || { cat "$tmp/log"; exit 1; }
+start_sshd() {
+    "$(command -v sshd)" -D -e -f "$tmp/server" 2>"$tmp/log" &
+    pid=$!
+    for _ in {1..100}; do
+        [[ -f $tmp/pid ]] && break
+        sleep .03
+    done
+    [[ -f $tmp/pid ]] || { cat "$tmp/log"; exit 1; }
+}
+stop_sshd() {
+    kill "$pid"
+    wait "$pid" || :
+    rm -f "$tmp/pid"
+}
+start_sshd
 mkdir "$tmp/a b"
 printf 'export ACTIVATED=yes HOME="%s"\n' "$tmp" >"$tmp/env"
 "$dock" new demo --provider codex --host cloud --cwd "$tmp/a b" --source "$tmp/env"
@@ -139,6 +147,31 @@ json_job=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["wor
 [[ $("$dock" attach "$json_job") == 'json-ok' ]]
 "$dock" status "$json_job" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["job"] == sys.argv[1] and d["state"] == "completed" and d["exitCode"] == 0' "$json_job"
 if "$dock" run -w demo --json -- true; then exit 1; fi
+# attach must outlive an outage, resume without repeating output, and keep an
+# exit code that SSH also uses for its own failures.
+job=$("$dock" run -w demo -d -- sh -c 'echo before; sleep 4; echo after; exit 255')
+"$dock" attach "$job" >"$tmp/followed" 2>"$tmp/followed.err" &
+attached=$!
+for _ in {1..100}; do
+    [[ -s $tmp/followed ]] && break
+    sleep .05
+done
+stop_sshd
+"$dock" stop demo
+sleep 2
+start_sshd
+rc=0
+wait "$attached" || rc=$?
+[[ $rc == 255 && $(cat "$tmp/followed") == $'before\nafter' ]] || { cat "$tmp/followed" "$tmp/followed.err"; exit 1; }
+grep -q 'connection lost; reconnecting' "$tmp/followed.err"
+# Without a first connection there is nothing to resume, so it fails at once.
+"$dock" stop demo
+stop_sshd
+rc=0
+SECONDS=0
+"$dock" attach "$job" 2>/dev/null || rc=$?
+[[ $rc == 255 && $SECONDS -lt 10 ]]
+start_sshd
 cancel=$("$dock" run -w demo -d -- sleep 60)
 "$dock" cancel "$cancel"
 rc=0

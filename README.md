@@ -94,6 +94,9 @@ expansion).
 - `-d --json`: prints one compact JSON line `{"job":"NAME:ID","workspace":"NAME"}`
   once started instead of `NAME:ID`. `--json` requires `-d`/`--detach`.
 - `--for 30s|15m|2h`: limits runtime (exit code `124`; cancellation is `130`).
+- `dock attach JOB` follows a job to the end and returns its exit code. If SSH
+  drops, it reconnects for up to 5 minutes per outage and resumes at the first
+  byte not yet received. The job itself is never restarted.
 - Status and logs live under `~/.local/share/dock/jobs` on the VM.
 - Jobs and automatic sync require Python 3.9+ on Linux.
 

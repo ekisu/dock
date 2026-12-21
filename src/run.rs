@@ -3,9 +3,11 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Read, Write},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 
@@ -298,6 +300,140 @@ pub fn status(dir: &Path, job: &str, json: bool) -> Result<()> {
         }))?
     );
     Ok(())
+}
+
+/// OpenSSH reports its own failures with this code.
+const CONNECTION_LOST: i32 = 255;
+const RECONNECT_FOR: Duration = Duration::from_secs(300);
+
+/// Runs repeatable helpers over SSH and reconnects when the connection drops.
+struct Link {
+    conn: Connection,
+    w: Workspace,
+    connected: bool,
+    lost: Option<Instant>,
+    delay: Duration,
+}
+
+impl Link {
+    /// Returns the helper's exit code, or `None` when it should be repeated.
+    /// A workspace that never answered fails at once, like other commands.
+    fn attempt(&mut self, argv: &[String], out: &mut impl Write) -> Result<Option<i32>> {
+        let mut ssh = match self.conn.session(&self.w, Some(argv)) {
+            Err(err) if self.connected => {
+                eprintln!("dock: {err:#}");
+                return self.pause();
+            }
+            other => other?,
+        };
+        let up = self.conn.active(&self.w)?;
+        self.connected |= up;
+        let started = Instant::now();
+        let mut child = ssh
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("cannot start SSH client")?;
+        let mut src = child.stdout.take().context("missing SSH output")?;
+        let mut buf = [0; 64 * 1024];
+        let mut progress = false;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            progress = true;
+            if let Err(err) = out.write_all(&buf[..n]).and_then(|()| out.flush()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err).context("cannot write job output");
+            }
+        }
+        let code = child.wait()?.code().unwrap_or(CONNECTION_LOST);
+        self.connected |= progress || code != CONNECTION_LOST;
+        if code != CONNECTION_LOST || !self.connected {
+            self.lost = None;
+            return Ok(Some(code));
+        }
+        // A master that accepts connections but drops every session at once
+        // still counts as the same outage.
+        if progress || (up && started.elapsed() > Duration::from_secs(10)) {
+            self.lost = None;
+        }
+        self.pause()
+    }
+
+    fn pause(&mut self) -> Result<Option<i32>> {
+        let since = *self.lost.get_or_insert_with(|| {
+            eprintln!("dock: connection lost; reconnecting");
+            self.delay = Duration::from_secs(1);
+            Instant::now()
+        });
+        ensure!(
+            since.elapsed() < RECONNECT_FOR,
+            "could not reconnect within {} minutes; the job was not stopped, run dock attach again",
+            RECONNECT_FOR.as_secs() / 60
+        );
+        std::thread::sleep(self.delay);
+        self.delay = (self.delay * 2).min(Duration::from_secs(15));
+        Ok(None)
+    }
+}
+
+struct Counted<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Follow a job until it ends. After a dropped connection, output resumes at
+/// the first byte not yet received; the job itself is never started again.
+pub fn attach(dir: &Path, job: &str) -> Result<()> {
+    let (name, _) = job_target(job)?;
+    let (conn, w) = workspace(dir, name)?;
+    let mut link = Link {
+        conn,
+        w,
+        connected: false,
+        lost: None,
+        delay: Duration::ZERO,
+    };
+    let mut out = Counted {
+        inner: std::io::stdout().lock(),
+        bytes: 0,
+    };
+    loop {
+        let mut argv = helper("follow", job);
+        argv.push(out.bytes.to_string());
+        match link.attempt(&argv, &mut out)? {
+            Some(0) => break,
+            Some(code) => std::process::exit(code),
+            None => {}
+        }
+    }
+    // A job may itself exit with 255, so its code never travels as SSH's.
+    loop {
+        let mut raw = Vec::new();
+        match link.attempt(&helper("status", job), &mut raw)? {
+            Some(0) => {
+                let raw = String::from_utf8(raw).context("remote status output is not UTF-8")?;
+                std::process::exit(parse_job_state(&raw)?.1.unwrap_or(1));
+            }
+            Some(code) => std::process::exit(code),
+            None => {}
+        }
+    }
 }
 
 pub fn job(dir: &Path, action: &str, job: &str) -> Result<()> {

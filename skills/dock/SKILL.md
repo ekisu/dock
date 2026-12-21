@@ -13,7 +13,7 @@ Use only on a trusted portal VM when the user requests delegation. Check `dock c
 
 Use `-w NAME` for an existing workspace without syncing. For the current Git worktree, omit `-w NAME` after reviewing tracked and nonignored untracked files for secrets. This provisions a scratch workspace on first use (one Cloud turn) and incrementally syncs local changes, including deletions. Resolve conflicts before retrying.
 
-For autonomous work, add `-d` before `--` and retain the job ID; `-d --json` prints one JSON line `{"job":"NAME:ID","workspace":"NAME"}`. `--for 2h` limits process runtime, not token validity. Check `dock status JOB` (or `--json` for `job`, `state`, `exitCode`) and `dock logs JOB` or follow with `dock attach JOB`; a job ID confirms startup, not successful inference. `dock jobs -w NAME --json` lists structured jobs (`job`, `workspace`, `state`, `exitCode`). Use `dock cancel JOB` to cancel.
+For autonomous work, add `-d` before `--` and retain the job ID; `-d --json` prints one JSON line `{"job":"NAME:ID","workspace":"NAME"}`. `--for 2h` limits process runtime, not token validity. Check `dock status JOB` (or `--json` for `job`, `state`, `exitCode`) and `dock logs JOB` or follow with `dock attach JOB`, which reconnects by itself when SSH drops, resumes the output and returns the job's exit code. If it gives up, attach to the same job again; never start a second copy. A job ID confirms startup, not successful inference. `dock jobs -w NAME --json` lists structured jobs (`job`, `workspace`, `state`, `exitCode`). Use `dock cancel JOB` to cancel.
 
 ## Manual workspaces and commands
 

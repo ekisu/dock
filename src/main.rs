@@ -56,7 +56,7 @@ enum Action {
     },
     /// Print a detached job's output
     Logs { job: String },
-    /// Follow a detached job and return its exit code
+    /// Follow a detached job across dropped connections and return its exit code
     Attach { job: String },
     /// Request termination of a detached job
     Cancel { job: String },
@@ -510,7 +510,7 @@ fn dispatch(action: Action) -> Result<()> {
         Action::Jobs { workspace, json } => run::list(&dir, workspace, json)?,
         Action::Status { job, json } => run::status(&dir, &job, json)?,
         Action::Logs { job } => run::job(&dir, "logs", &job)?,
-        Action::Attach { job } => run::job(&dir, "attach", &job)?,
+        Action::Attach { job } => run::attach(&dir, &job)?,
         Action::Cancel { job } => run::job(&dir, "cancel", &job)?,
         Action::Auth {
             provider: Provider::Codex,

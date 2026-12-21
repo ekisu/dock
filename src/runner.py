@@ -152,7 +152,7 @@ def status(job):
     return state
 
 
-def manage(action, key):
+def manage(action, key, *args):
     if action == "list":
         for job in sorted(JOBS.glob(key + ":*")):
             if (job / "status").is_file():
@@ -168,15 +168,17 @@ def manage(action, key):
             raise ValueError("job is not running")
         (job / "cancel").touch()
     else:
+        # Follow resumes at a byte offset. The client reads the job's exit code
+        # with status, because SSH reports its own failures as 255.
         with (job / "output").open("rb") as out:
+            if action == "follow":
+                out.seek(int(args[0]))
             while True:
                 state = status(job)
                 shutil.copyfileobj(out, sys.stdout.buffer)
                 sys.stdout.buffer.flush()
-                if action == "logs":
+                if action == "logs" or state != "running":
                     return 0
-                if state != "running":
-                    return 1 if state == "unknown" else int(state.split()[-1])
                 time.sleep(.2)
     return 0
 
@@ -267,7 +269,7 @@ def main():
     if action in ("run", "detach"):
         return launch(JOBS / key if action == "detach" else None,
                       int(args[0]), args[1], args[2:])
-    return manage(action, key)
+    return manage(action, key, *args)
 
 
 try:
