@@ -1,0 +1,31 @@
+src/run.rs
+  s_938a4e5fb3ee83::t_09acb2fbc43f27 6,10,305-437
+  s_938a4e5fb3ee83::t_9df224c344637c 438
+src/main.rs
+  s_938a4e5fb3ee83::t_1e1a1a3d146ca0 59,513
+tests/ssh.sh
+  s_938a4e5fb3ee83::t_b4efac701be607 46-60,150-173
+  s_938a4e5fb3ee83::t_91d176c5de2eb3 174
+src/runner.py
+  s_938a4e5fb3ee83::t_633298c20d3e53 155,171-172,174-175,180,272
+README.md
+  s_938a4e5fb3ee83::t_1b61ac94073732 97-99
+skills/dock/SKILL.md
+  s_938a4e5fb3ee83::t_7a594f69705758 16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4fbcd9cf89bc11e4ac27466e4b454512a03e602f",
+  "prompts": {},
+  "sessions": {
+    "s_938a4e5fb3ee83": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6564a877ffe4g4Qek6mA0cTP0",
+        "model": "unknown"
+      },
+      "human_author": "Ramon Dantas <ramon.dantas@facio.com>"
+    }
+  }
+}
