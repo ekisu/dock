@@ -1,10 +1,23 @@
 use crate::{Workspace, ssh::Connection};
 use anyhow::{Context, Result, ensure};
+use sha2::Digest;
 use std::process::{Command, Stdio};
 
-pub fn copy(conn: &Connection, w: &Workspace, push: bool, src: &str, dst: &str) -> Result<()> {
+pub fn copy(
+    conn: &Connection,
+    w: &Workspace,
+    push: bool,
+    dereference: bool,
+    src: &str,
+    dst: &str,
+) -> Result<()> {
     let (local, remote, local_mode, remote_mode) = if push {
-        (src, dst, "push", "receive")
+        (
+            src,
+            dst,
+            if dereference { "push-deref" } else { "push" },
+            "receive",
+        )
     } else {
         (dst, src, "receive", "pull")
     };
@@ -64,8 +77,8 @@ pub fn sync(
             .next()
             .unwrap()
     ));
-    let lock = std::fs::File::open(dir)?;
-    lock.lock()?;
+    let key = hex::encode(sha2::Sha256::digest(cache.as_os_str().as_encoded_bytes()));
+    let _lock = crate::lock(dir, "sync", &key)?;
     let pending = tempfile::NamedTempFile::new_in(dir)?;
     let helper = include_str!("transfer.py");
     let mut local = Command::new("python3");

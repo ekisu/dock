@@ -91,6 +91,8 @@ is the raw SSH path with literal arguments (use `sh -c` for pipelines or
 expansion).
 
 - `-d` / `--detach`: prints `NAME:ID` once started. Detached jobs have no stdin.
+- `-d --json`: prints one compact JSON line `{"job":"NAME:ID","workspace":"NAME"}`
+  once started instead of `NAME:ID`. `--json` requires `-d`/`--detach`.
 - `--for 30s|15m|2h`: limits runtime (exit code `124`; cancellation is `130`).
 - Status and logs live under `~/.local/share/dock/jobs` on the VM.
 - Jobs and automatic sync require Python 3.9+ on Linux.
@@ -117,12 +119,46 @@ local script via `sh -se` remotely before registration.
   files; outside Git, sends all regular files. Does not delete extra remote files.
 - `dock pull NAME REMOTE LOCAL`: downloads a file or directory, including
   ignored outputs. Relative remote paths resolve from the workspace directory.
-- Transfers require Python 3.9+ on both ends and skip symlinks, special files
-  and `.git`.
+- `dock push` fails on selected symlinks by default with an error naming
+  them. Pass `--dereference` to follow symlinks and upload their target files
+  or directories instead. `.git` and ignored paths stay excluded; special
+  files are skipped by default and rejected under `--dereference`.
+- `dock pull` and automatic sync skip symlinks and special files. File
+  contents are verified end-to-end with SHA-256 digests; sync also rejects
+  conflicting remote edits and propagates deletions only when the remote copy
+  is unchanged.
+- Transfers require Python 3.9+ on both ends.
 
 `stop` closes the multiplexed SSH connection (10-minute idle timeout) without
 cancelling detached jobs or destroying the Cloud runtime. `rm` forgets a
 disconnected alias locally.
+
+## JSON output
+
+Commands with `--json` print one compact JSON value on stdout; errors remain on
+stderr with a non-zero exit code.
+
+- `dock ls --json`: array of registered workspaces with `name`, `provider`,
+  `host`, `connected` and `transport`, plus local metadata `cwd`, `source`,
+  `environment` and `revision` (always present, `null` when not applicable).
+  It reads only local registry files and SSH control sockets, without opening
+  extra SSH sessions.
+- `dock info NAME [--json]`: combines local metadata with remote facts
+  gathered in a single SSH session. JSON adds `remoteCwd` (`pwd -P`), `arch`
+  (`uname -m`), `cpus` (available CPUs) and `memoryBytes` (the smaller of
+  `/proc/meminfo` `MemTotal` and any finite cgroup v2/v1 memory limit) to the
+  `ls --json` fields. Without `--json`, the same facts print as readable
+  `key: value` lines. If the remote command fails, `dock info` exits non-zero
+  and prints no JSON.
+- `dock run -d --json`: prints `{"job":"NAME:ID","workspace":"NAME"}` after
+  the detached job starts. It is rejected without `-d`/`--detach`.
+- `dock status JOB --json`: prints
+  `{"job":"NAME:ID","state":"failed","exitCode":42}`. The state mirrors the
+  text status (`running`, `unknown`, `completed`, `failed`, `cancelled`,
+  `timed-out`); `running` and `unknown` use `"exitCode":null`.
+- `dock jobs [-w NAME] --json`: prints an array of objects with `job`,
+  `workspace`, `state` and `exitCode`, resolving the current Git worktree
+  when `-w` is omitted. The default tabular output is unchanged.
 
 ### Repository templates (experimental)
 

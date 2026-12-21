@@ -1,6 +1,7 @@
 use crate::Workspace;
 use anyhow::{Context, Result, ensure};
 use std::{
+    fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -73,11 +74,13 @@ pub fn is_scratch(path: &str) -> bool {
 
 pub struct Connection {
     socket: PathBuf,
+    lock: PathBuf,
 }
 impl Connection {
     pub fn new(dir: &Path, name: &str) -> Self {
         Self {
             socket: dir.join(format!("{name}.sock")),
+            lock: crate::lock_path(dir, "ssh", name),
         }
     }
 
@@ -100,7 +103,7 @@ impl Connection {
             .success())
     }
 
-    pub fn stop(&self, w: &Workspace) -> Result<()> {
+    fn stop_locked(&self, w: &Workspace) -> Result<()> {
         if self.active(w)? {
             ensure!(
                 self.base(w)
@@ -109,8 +112,76 @@ impl Connection {
                     .success(),
                 "failed to close SSH connection"
             );
+        } else if self.socket.try_exists()? {
+            match fs::remove_file(&self.socket) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "cannot remove stale SSH control socket {}",
+                            self.socket.display()
+                        )
+                    });
+                }
+            }
         }
         Ok(())
+    }
+
+    pub fn stop(&self, w: &Workspace) -> Result<()> {
+        let _lock = crate::lock_file(&self.lock)?;
+        self.stop_locked(w)
+    }
+
+    fn ensure_master(&self, w: &Workspace) -> Result<bool> {
+        ensure!(
+            !self.socket.as_os_str().as_encoded_bytes().contains(&b'%')
+                && self.socket.as_os_str().len() < 86,
+            "SSH socket path too long or contains %; use a shorter DOCK_HOME or name"
+        );
+        if self.active(w)? {
+            return Ok(true);
+        }
+        let _lock = crate::lock_file(&self.lock)?;
+        if self.active(w)? {
+            return Ok(true);
+        }
+        if self.socket.try_exists()? {
+            fs::remove_file(&self.socket).with_context(|| {
+                format!(
+                    "cannot remove stale SSH control socket {}",
+                    self.socket.display()
+                )
+            })?;
+        }
+        if w.portal.is_none() {
+            configured(&w.host)?;
+        }
+        let mut cmd = self.base(w);
+        if let Some(portal) = &w.portal {
+            portal.configure(&mut cmd);
+        }
+        cmd.args([
+            "-oControlMaster=yes",
+            "-oControlPersist=600",
+            "-oServerAliveInterval=30",
+            "-oServerAliveCountMax=3",
+            "-T",
+        ])
+        .arg(&w.host)
+        .arg(remote(w, Some(&["true".into()])));
+        let status = cmd
+            .stdin(Stdio::null())
+            .status()
+            .context("cannot start SSH master")?;
+        if status.success() && self.active(w)? {
+            return Ok(true);
+        }
+        self.stop_locked(w)?;
+        // The caller can still run one direct client without racing to create
+        // a master, preserving remote command errors and exit codes.
+        Ok(false)
     }
 
     pub fn scratch(&self, w: &Workspace) -> Result<String> {
@@ -135,38 +206,40 @@ impl Connection {
     }
 
     pub fn connect(&self, w: &Workspace) -> Result<()> {
-        ensure!(
-            !self.socket.as_os_str().as_encoded_bytes().contains(&b'%')
-                && self.socket.as_os_str().len() < 86,
-            "SSH socket path too long or contains %; use a shorter DOCK_HOME or name"
-        );
-        let result = self
-            .session(w, Some(&["true".into()]))?
-            .stdin(Stdio::null())
-            .status()?;
-        if !result.success() || !self.active(w)? {
+        let result = self.ensure_master(w).and_then(|established| {
+            ensure!(established, "SSH master did not stay active");
+            let status = self
+                .session(w, Some(&["true".into()]))?
+                .stdin(Stdio::null())
+                .status()?;
+            ensure!(status.success() && self.active(w)?);
+            Ok(())
+        });
+        if let Err(err) = result {
             self.stop(w)?;
             ensure!(
                 w.portal.is_none(),
                 "portal connection failed; check codex login status, runtime, host key and checkout"
             );
-            anyhow::bail!(
-                "cannot open SSH master; check host, remote paths and multiplexing support"
+            return Err(err).context(
+                "cannot open SSH master; check host, remote paths and multiplexing support",
             );
         }
         Ok(())
     }
 
     pub fn session(&self, w: &Workspace, args: Option<&[String]>) -> Result<Command> {
-        let mut cmd = self.base(w);
+        let established = self.ensure_master(w)?;
+        let mut cmd = if established {
+            self.base(w)
+        } else {
+            ssh(w.portal.is_some())
+        };
         if let Some(portal) = &w.portal {
             portal.configure(&mut cmd);
-        } else if !self.active(w)? {
-            configured(&w.host)?;
         }
         cmd.args([
-            "-oControlMaster=auto",
-            "-oControlPersist=600",
+            "-oControlMaster=no",
             "-oServerAliveInterval=30",
             "-oServerAliveCountMax=3",
         ]);

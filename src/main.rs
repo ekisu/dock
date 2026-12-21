@@ -43,9 +43,17 @@ enum Action {
     Jobs {
         #[arg(short, long, value_parser=id)]
         workspace: Option<String>,
+        /// Print a JSON array with structured job fields
+        #[arg(long)]
+        json: bool,
     },
     /// Print a detached job's status
-    Status { job: String },
+    Status {
+        job: String,
+        /// Print the status as a JSON object
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a detached job's output
     Logs { job: String },
     /// Follow a detached job and return its exit code
@@ -67,6 +75,9 @@ enum Action {
     /// List runnable saved Codex Cloud environments
     Environments,
     /// Upload a file or directory, respecting Git ignore rules for directory uploads
+    #[command(
+        long_about = "Upload a file or directory, respecting Git ignore rules for directory uploads.\n\nSelected symlinks cause an error unless --dereference is given."
+    )]
     Push {
         #[arg(value_parser=id)]
         name: String,
@@ -75,6 +86,9 @@ enum Action {
         remote: Option<String>,
         #[arg(long)]
         to: Option<String>,
+        /// Follow selected symlinks and upload their target contents
+        #[arg(long)]
+        dereference: bool,
     },
     /// Download a file or directory
     Pull {
@@ -85,6 +99,13 @@ enum Action {
     },
     /// List registered workspaces and local SSH connection state
     Ls {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show local workspace metadata and remote runtime facts
+    Info {
+        #[arg(value_parser=id)]
+        name: String,
         #[arg(long)]
         json: bool,
     },
@@ -201,6 +222,200 @@ struct Workspace {
     source: Option<String>,
 }
 
+fn workspace_json(name: &str, w: &Workspace, connected: bool) -> serde_json::Value {
+    let portal = w.portal.as_ref();
+    serde_json::json!({
+        "name": name,
+        "provider": "codex",
+        "host": w.host.as_str(),
+        "connected": connected,
+        "transport": if portal.is_some() { "portal" } else { "ssh" },
+        "cwd": w.cwd.as_deref(),
+        "source": w.source.as_deref(),
+        "environment": portal.map(|p| p.environment.as_str()),
+        "revision": portal.and_then(|p| p.revision.as_deref()),
+    })
+}
+
+const INFO_SCRIPT: &str = r#"set -u
+printf 'remoteCwd\t%s\n' "$(pwd -P)"
+printf 'arch\t%s\n' "$(uname -m 2>/dev/null || :)"
+cpu=$(nproc 2>/dev/null || :)
+case "$cpu" in ''|*[!0-9]*|0) cpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || :) ;; esac
+case "$cpu" in ''|*[!0-9]*|0) cpu=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || :) ;; esac
+printf 'cpus\t%s\n' "$cpu"
+mem=0
+setmin() {
+    v=$1
+    case "$v" in ''|max|*[!0-9]*) return 0 ;; esac
+    if [ "$v" -le 0 ]; then return 0; fi
+    if [ "$mem" -eq 0 ]; then
+        if [ "$v" -le 1152921504606846976 ]; then mem=$v; fi
+    elif [ "$v" -lt "$mem" ]; then
+        mem=$v
+    fi
+}
+if [ -r /proc/meminfo ]; then
+    kb=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || :)
+    case "$kb" in ''|*[!0-9]*) ;; *) mem=$((kb * 1024)) ;; esac
+fi
+mount2=$(awk '{for (i=1;i<=NF;i++) if ($i=="-" && $(i+1)=="cgroup2") {print $5; exit}}' /proc/self/mountinfo 2>/dev/null || :)
+[ -n "$mount2" ] || mount2=/sys/fs/cgroup
+rel=$(awk -F: '$1=="0" && $2=="" {print $3; exit}' /proc/self/cgroup 2>/dev/null || :)
+case "$rel" in ''|/) suffix= ;; *) suffix=$rel ;; esac
+p="$mount2$suffix"
+while :; do
+    if [ -r "$p/memory.max" ]; then
+        IFS= read -r v < "$p/memory.max" || v=
+        setmin "$v"
+    fi
+    [ "$p" = "$mount2" ] && break
+    np=${p%/*}
+    [ -n "$np" ] || np=/
+    [ "$np" = "$p" ] && break
+    p=$np
+done
+mountmem=$(awk '{sep=0; for (i=1;i<=NF;i++) if ($i=="-") {sep=i; break}; if (sep && $(sep+1)=="cgroup" && $(sep+3) ~ /(^|,)memory(,|$)/) {print $5; exit}}' /proc/self/mountinfo 2>/dev/null || :)
+[ -n "$mountmem" ] || mountmem=/sys/fs/cgroup/memory
+rel=$(awk -F: '$2=="memory" {print $3; exit}' /proc/self/cgroup 2>/dev/null || :)
+case "$rel" in ''|/) suffix= ;; *) suffix=$rel ;; esac
+p="$mountmem$suffix"
+while :; do
+    if [ -r "$p/memory.limit_in_bytes" ]; then
+        IFS= read -r v < "$p/memory.limit_in_bytes" || v=
+        setmin "$v"
+    fi
+    [ "$p" = "$mountmem" ] && break
+    np=${p%/*}
+    [ -n "$np" ] || np=/
+    [ "$np" = "$p" ] && break
+    p=$np
+done
+printf 'memoryBytes\t%s\n' "$mem"
+"#;
+
+struct RemoteInfo {
+    cwd: String,
+    arch: String,
+    cpus: u64,
+    memory_bytes: u64,
+}
+
+fn remote_info(conn: &ssh::Connection, w: &Workspace) -> Result<RemoteInfo> {
+    let out = conn
+        .session(w, Some(&["sh".into(), "-c".into(), INFO_SCRIPT.into()]))?
+        .stdin(std::process::Stdio::null())
+        .output()
+        .context("cannot run remote info command")?;
+    ensure!(
+        out.status.success(),
+        "remote info failed{}: {}",
+        out.status
+            .code()
+            .map(|code| format!(" (exit {code})"))
+            .unwrap_or_default(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let text = String::from_utf8(out.stdout).context("remote info output is not UTF-8")?;
+    let mut remote_cwd = None;
+    let mut arch = None;
+    let mut cpus = None;
+    let mut memory_bytes = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('\t') else {
+            continue;
+        };
+        match key {
+            "remoteCwd" => remote_cwd = Some(value.to_owned()),
+            "arch" => arch = Some(value.to_owned()),
+            "cpus" => cpus = Some(value.to_owned()),
+            "memoryBytes" => memory_bytes = Some(value.to_owned()),
+            _ => {}
+        }
+    }
+    let cwd = remote_cwd.context("missing remoteCwd from info output")?;
+    ensure!(cwd.starts_with('/'), "invalid remoteCwd from info output");
+    let arch = arch.context("missing arch from info output")?;
+    ensure!(!arch.is_empty(), "invalid arch from info output");
+    let cpus: u64 = cpus
+        .context("missing cpus from info output")?
+        .parse()
+        .context("invalid cpus from info output")?;
+    ensure!(cpus > 0, "invalid cpus from info output");
+    let memory_bytes: u64 = memory_bytes
+        .context("missing memoryBytes from info output")?
+        .parse()
+        .context("invalid memoryBytes from info output")?;
+    ensure!(memory_bytes > 0, "invalid memoryBytes from info output");
+    Ok(RemoteInfo {
+        cwd,
+        arch,
+        cpus,
+        memory_bytes,
+    })
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+fn text_or_dash(value: Option<&str>) -> &str {
+    value.unwrap_or("-")
+}
+
+fn info(conn: &ssh::Connection, w: &Workspace, name: &str, json: bool) -> Result<()> {
+    let remote = remote_info(conn, w)?;
+    let connected = conn.active(w)?;
+    if json {
+        let mut value = workspace_json(name, w, connected);
+        let obj = value
+            .as_object_mut()
+            .context("invalid workspace JSON object")?;
+        obj.insert("remoteCwd".into(), serde_json::Value::String(remote.cwd));
+        obj.insert("arch".into(), serde_json::Value::String(remote.arch));
+        obj.insert("cpus".into(), serde_json::json!(remote.cpus));
+        obj.insert("memoryBytes".into(), serde_json::json!(remote.memory_bytes));
+        println!("{}", serde_json::to_string(&value)?);
+    } else {
+        let portal = w.portal.as_ref();
+        println!("name: {name}");
+        println!("provider: codex");
+        println!("host: {}", w.host);
+        println!(
+            "transport: {}",
+            if portal.is_some() { "portal" } else { "ssh" }
+        );
+        println!("connected: {connected}");
+        println!("cwd: {}", text_or_dash(w.cwd.as_deref()));
+        println!("source: {}", text_or_dash(w.source.as_deref()));
+        println!(
+            "environment: {}",
+            text_or_dash(portal.map(|p| p.environment.as_str()))
+        );
+        println!(
+            "revision: {}",
+            text_or_dash(portal.and_then(|p| p.revision.as_deref()))
+        );
+        println!("remoteCwd: {}", remote.cwd);
+        println!("arch: {}", remote.arch);
+        println!("cpus: {}", remote.cpus);
+        println!("memoryBytes: {}", remote.memory_bytes);
+        println!("memory: {}", human_bytes(remote.memory_bytes));
+    }
+    Ok(())
+}
+
 fn home() -> Result<PathBuf> {
     let dir = env::var_os("DOCK_HOME")
         .map(PathBuf::from)
@@ -218,6 +433,27 @@ fn home() -> Result<PathBuf> {
         dir.display()
     );
     Ok(dir)
+}
+
+pub(crate) fn lock_path(dir: &Path, kind: &str, key: &str) -> PathBuf {
+    dir.join(format!(".dock-{kind}-{key}.lock"))
+}
+
+pub(crate) fn lock_file(path: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .with_context(|| format!("cannot open lock {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("cannot lock {}", path.display()))?;
+    Ok(file)
+}
+
+fn lock(dir: &Path, kind: &str, key: &str) -> Result<fs::File> {
+    lock_file(&lock_path(dir, kind, key))
 }
 
 // Retired browser registrations may still be present in DOCK_HOME. They
@@ -271,8 +507,8 @@ fn dispatch(action: Action) -> Result<()> {
         Action::Lease(action) => run::lease(&dir, action)?,
         Action::Credentials => credentials::inspect()?,
         Action::Run(args) => run::start(&dir, args)?,
-        Action::Jobs { workspace } => run::list(&dir, workspace)?,
-        Action::Status { job } => run::job(&dir, "status", &job)?,
+        Action::Jobs { workspace, json } => run::list(&dir, workspace, json)?,
+        Action::Status { job, json } => run::status(&dir, &job, json)?,
         Action::Logs { job } => run::job(&dir, "logs", &job)?,
         Action::Attach { job } => run::job(&dir, "attach", &job)?,
         Action::Cancel { job } => run::job(&dir, "cancel", &job)?,
@@ -280,8 +516,7 @@ fn dispatch(action: Action) -> Result<()> {
             provider: Provider::Codex,
             codex,
         } => {
-            let guard = fs::File::open(&dir)?;
-            guard.lock()?;
+            let _lock = lock(&dir, "auth", "codex")?;
             auth::run(&codex.unwrap_or_else(portal::default_cli))?;
         }
         Action::Environments => cloud::environments()?,
@@ -312,9 +547,9 @@ fn dispatch(action: Action) -> Result<()> {
             let empty = empty
                 || devenv.is_some()
                 || (from.as_deref() == Some("base") && cwd.is_none() && revision.is_none());
-            // Serialize registration so two creators cannot reuse the same master.
-            let guard = fs::File::open(&dir)?;
-            guard.lock()?;
+            // Serialize only creators of this name; different workspaces must
+            // be able to provision and connect concurrently.
+            let guard = lock(&dir, "name", &name)?;
             let path = file(&name);
             ensure!(
                 !path.try_exists()?,
@@ -419,34 +654,20 @@ fn dispatch(action: Action) -> Result<()> {
                 ensure!(id(name).is_ok(), "invalid workspace name");
                 let Some(w) = read(&path)? else { continue };
                 let connected = ssh::Connection::new(&dir, name).active(&w)?;
-                rows.push((
-                    name.to_string(),
-                    w.host,
-                    connected,
-                    if w.portal.is_some() { "portal" } else { "ssh" },
-                ));
+                rows.push((name.to_string(), w, connected));
             }
-            rows.sort();
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
             if json {
                 let entries: Vec<_> = rows
                     .iter()
-                    .map(|(name, host, connected, transport)| {
-                        serde_json::json!({
-                            "name": name, "provider": "codex",
-                            "host": host, "connected": connected,
-                            "transport": transport
-                        })
-                    })
+                    .map(|(name, w, connected)| workspace_json(name, w, *connected))
                     .collect();
                 println!("{}", serde_json::to_string(&entries)?);
             } else {
                 println!("NAME\tPROVIDER\tHOST\tCONNECTION");
-                for (name, host, up, transport) in rows {
-                    let host = if transport == "portal" {
-                        "(portal)"
-                    } else {
-                        &host
-                    };
+                for (name, w, up) in rows {
+                    let portal = w.portal.is_some();
+                    let host = if portal { "(portal)" } else { &w.host };
                     println!(
                         "{name}\tcodex\t{host}\t{}",
                         if up { "connected" } else { "disconnected" }
@@ -483,6 +704,7 @@ fn dispatch(action: Action) -> Result<()> {
         }
         | Action::Push { ref name, .. }
         | Action::Pull { ref name, .. }
+        | Action::Info { ref name, .. }
         | Action::Exec { ref name, .. }
         | Action::Stop { ref name }
         | Action::Rm { ref name } => {
@@ -499,7 +721,11 @@ fn dispatch(action: Action) -> Result<()> {
             let conn = ssh::Connection::new(&dir, name);
             match &action {
                 Action::Push {
-                    local, remote, to, ..
+                    local,
+                    remote,
+                    to,
+                    dereference,
+                    ..
                 } => {
                     let dest = if let Some(dst) = remote.as_ref().or(to.as_ref()) {
                         dst.clone()
@@ -514,11 +740,12 @@ fn dispatch(action: Action) -> Result<()> {
                             .context("expected UTF-8")?
                             .to_owned()
                     };
-                    transfer::copy(&conn, &w, true, local, &dest)?;
+                    transfer::copy(&conn, &w, true, *dereference, local, &dest)?;
                 }
                 Action::Pull { remote, local, .. } => {
-                    transfer::copy(&conn, &w, false, remote, local)?
+                    transfer::copy(&conn, &w, false, false, remote, local)?
                 }
+                Action::Info { json, .. } => info(&conn, &w, name, *json)?,
                 Action::Stop { .. } => conn.stop(&w)?,
                 Action::Rm { .. } => {
                     ensure!(!conn.active(&w)?, "run dock stop {name} first");

@@ -3,11 +3,14 @@
 set -euo pipefail
 python3 -IS "$(dirname "$0")/leases.py"
 python3 -IS "$(dirname "$0")/consumers.py"
+python3 -IS "$(dirname "$0")/transfer_safety.py"
 dock=${1:-target/debug/dock}
 tmp=$(mktemp -d)
 export DOCK_HOME="$tmp/dock" DOCK_SSH_CONFIG="$tmp/client"
 cleanup() {
-    "$dock" stop demo 2>/dev/null || :
+    for name in demo parallel-a parallel-b; do
+        "$dock" stop "$name" 2>/dev/null || :
+    done
     if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || :; fi
     rm -rf "$tmp"
 }
@@ -52,7 +55,7 @@ printf 'export ACTIVATED=yes HOME="%s"\n' "$tmp" >"$tmp/env"
 "$dock" new demo --provider codex --host cloud --cwd "$tmp/a b" --source "$tmp/env"
 # Retired registrations must not block SSH workspaces or execute commands.
 printf '%s\n' '{"browser":{"url":"unused","cwd":"/tmp","revision":"unused"}}' >"$DOCK_HOME/old.json"
-"$dock" ls --json | python3 -c 'import json,sys; [w] = json.load(sys.stdin); assert w["name"] == "demo" and w["connected"]'
+"$dock" ls --json | python3 -c 'import json,sys; [w] = json.load(sys.stdin); assert w["name"] == "demo" and w["connected"] and w["cwd"] == sys.argv[1] and w["source"] == sys.argv[2] and w["environment"] is None and w["revision"] is None' "$tmp/a b" "$tmp/env"
 if "$dock" exec old -- touch "$tmp/unwanted" 2>"$tmp/retired"; then exit 1; fi
 grep -q 'dock rm old' "$tmp/retired"
 [[ -f "$DOCK_HOME/old.json" && ! -e "$tmp/unwanted" ]]
@@ -63,6 +66,8 @@ arg=$'x\\y\n'\''$(exit 9); echo nope'
 [[ $("$dock" exec demo -- printf %s "$arg") == "$arg" ]]
 [[ $("$dock" exec demo -- sh -c 'echo "$ACTIVATED:$PWD"') == "yes:$tmp/a b" ]]
 [[ $(echo stream | "$dock" exec demo -- cat) == stream ]]
+"$dock" info demo --json | python3 -c 'import json,os,sys; d=json.load(sys.stdin); assert d["name"] == "demo" and d["connected"] and d["cwd"] == sys.argv[1] and d["source"] == sys.argv[2] and d["environment"] is None and d["revision"] is None and d["remoteCwd"] == os.path.realpath(sys.argv[1]) and d["arch"] and d["cpus"] > 0 and d["memoryBytes"] > 0' "$tmp/a b" "$tmp/env"
+"$dock" info demo | grep -q '^cpus: '
 # Push honours ignore rules without dropping uncommitted files. Pull is literal.
 mkdir -p "$tmp/source/sub dir"
 git init -q "$tmp/source"
@@ -73,13 +78,20 @@ git -C "$tmp/source" add tracked
 echo 'uncommitted' >>"$tmp/source/tracked"
 head -c 262144 /dev/urandom >"$tmp/source/sub dir/bin"
 chmod +x "$tmp/source/sub dir/bin"
-ln -s "$tmp/user" "$tmp/source/link"
-"$dock" push demo "$tmp/source" --to "remote data"
+printf 'linked payload\n' >"$tmp/link-target"
+ln -s "$tmp/link-target" "$tmp/source/link"
+if "$dock" push demo "$tmp/source" --to "remote data" 2>"$tmp/push-symlink"; then exit 1; fi
+grep -q 'symlink' "$tmp/push-symlink"
+grep -q 'link' "$tmp/push-symlink"
+"$dock" push demo "$tmp/source" --dereference --to "remote data"
 dest="$tmp/a b/remote data"
-[[ ! -e "$dest/.git" && ! -e "$dest/ignored" && ! -L "$dest/link" ]]
+[[ ! -e "$dest/.git" && ! -e "$dest/ignored" ]]
+[[ ! -L "$dest/link" && -f "$dest/link" ]]
+cmp "$tmp/link-target" "$dest/link"
 "$dock" pull demo 'remote data' "$tmp/recovered"
 cmp "$tmp/source/sub dir/bin" "$tmp/recovered/sub dir/bin"
 cmp "$tmp/source/tracked" "$tmp/recovered/tracked"
+cmp "$tmp/link-target" "$tmp/recovered/link"
 [[ -x "$tmp/recovered/sub dir/bin" ]]
 "$dock" push demo "$tmp/source/tracked" 'literal $PATH'
 "$dock" pull demo 'literal $PATH' "$tmp/single"
@@ -119,19 +131,75 @@ out=$("$dock" attach "$job") || rc=$?
 [[ $("$dock" status "$job") == 'failed 42' ]]
 [[ $("$dock" logs "$job") == "$arg" ]]
 "$dock" jobs -w demo | grep -F "$job"
+"$dock" status "$job" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["job"] == sys.argv[1] and d["state"] == "failed" and d["exitCode"] == 42' "$job"
+"$dock" jobs -w demo --json | python3 -c 'import json,sys; items=json.load(sys.stdin); [i]=[x for x in items if x["job"] == sys.argv[1]]; assert i["workspace"] == "demo" and i["state"] == "failed" and i["exitCode"] == 42' "$job"
+json_out=$("$dock" run -w demo -d --json -- sh -c 'printf json-ok')
+[[ "$json_out" != *$'\n'* ]]
+json_job=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); assert d["workspace"] == "demo" and d["job"].startswith("demo:"); print(d["job"])' "$json_out")
+[[ $("$dock" attach "$json_job") == 'json-ok' ]]
+"$dock" status "$json_job" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["job"] == sys.argv[1] and d["state"] == "completed" and d["exitCode"] == 0' "$json_job"
+if "$dock" run -w demo --json -- true; then exit 1; fi
 cancel=$("$dock" run -w demo -d -- sleep 60)
 "$dock" cancel "$cancel"
 rc=0
 "$dock" attach "$cancel" || rc=$?
 [[ $rc == 130 ]]
+"$dock" status "$cancel" --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["job"] == sys.argv[1] and d["state"] == "cancelled" and d["exitCode"] == 130' "$cancel"
 rc=0
 "$dock" run -w demo --for 1s -- sleep 60 || rc=$?
 [[ $rc == 124 ]]
 "$dock" stop demo
 "$dock" ls --json | grep '"connected":false'
-"$dock" exec demo -- true
+# Concurrent clients on one workspace must share a single explicitly created
+# master instead of racing to become the control master.
+exec_pids=()
+for i in {1..12}; do
+    "$dock" exec demo -- sh -c 'printf "%s" "$1"' _ "$i" \
+        >"$tmp/exec-$i.out" 2>"$tmp/exec-$i.err" &
+    exec_pids+=("$!")
+done
+for i in {1..12}; do
+    wait "${exec_pids[$((i - 1))]}" || { cat "$tmp/exec-$i.err"; exit 1; }
+    [[ $(cat "$tmp/exec-$i.out") == "$i" ]]
+done
 "$dock" stop demo
 "$dock" rm demo
 if "$dock" new bad --host cloud --cwd "$tmp/missing"; then exit 1; fi
+[[ $("$dock" ls --json) == '[]' ]]
+# Two different names must provision concurrently: each source gate waits for
+# the other's marker with a timeout, which a DOCK_HOME-wide lock prevents.
+gate() {
+    local self=$1 other=$2
+    cat >"$tmp/$self" <<EOF
+if [ ! -e "$tmp/$self.ready" ]; then
+    : > "$tmp/$self.ready"
+    n=0
+    while [ ! -e "$tmp/$other.ready" ]; do
+        n=\$((n + 1))
+        if [ "\$n" -ge 100 ]; then
+            echo "timed out waiting for parallel dock new" >&2
+            exit 1
+        fi
+        sleep 0.05
+    done
+fi
+EOF
+}
+gate gate-a gate-b
+gate gate-b gate-a
+"$dock" new parallel-a --host cloud --cwd "$tmp/a b" --source "$tmp/gate-a" \
+    >"$tmp/new-a.out" 2>"$tmp/new-a.err" &
+new_a=$!
+"$dock" new parallel-b --host cloud --cwd "$tmp/a b" --source "$tmp/gate-b" \
+    >"$tmp/new-b.out" 2>"$tmp/new-b.err" &
+new_b=$!
+wait "$new_a" || { cat "$tmp/new-a.err"; exit 1; }
+wait "$new_b" || { cat "$tmp/new-b.err"; exit 1; }
+[[ $("$dock" exec parallel-a -- printf %s a) == a ]]
+[[ $("$dock" exec parallel-b -- printf %s b) == b ]]
+"$dock" stop parallel-a
+"$dock" stop parallel-b
+"$dock" rm parallel-a
+"$dock" rm parallel-b
 [[ $("$dock" ls --json) == '[]' ]]
 echo 'SSH integration passed'

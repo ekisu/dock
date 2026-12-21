@@ -60,6 +60,7 @@ pub fn install(conn: &Connection, w: &Workspace, dir: tempfile::TempDir) -> Resu
         conn,
         w,
         true,
+        false,
         dir.path().to_str().context("non-UTF8 staging path")?,
         ".",
     )?;
