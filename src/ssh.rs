@@ -5,8 +5,6 @@ use std::{
     process::{Command, Stdio},
 };
 
-pub const SETUP: &str = "1. Open a running cloud chat in Codex Desktop with SSH enabled.\n2. Choose SSH → Set up SSH, name the profile, then select Create and copy command.";
-
 fn ssh(portal: bool) -> Command {
     let mut cmd = Command::new("ssh");
     if portal {
@@ -37,19 +35,7 @@ fn configured(host: &str) -> Result<()> {
                     || l.starts_with("proxycommand ")
                     || l.starts_with("proxyjump ")
             }),
-        "no SSH mapping for {host}. {SETUP}"
-    );
-    Ok(())
-}
-
-pub fn verify(host: &str) -> Result<()> {
-    configured(host)?;
-    ensure!(
-        ssh(false)
-            .args(["-S", "none", "-nT", host, "true"])
-            .status()?
-            .success(),
-        "SSH authentication failed. {SETUP}"
+        "no SSH config entry for {host}"
     );
     Ok(())
 }
@@ -165,7 +151,7 @@ impl Connection {
                 "portal connection failed; check codex login status, runtime, host key and checkout"
             );
             anyhow::bail!(
-                "cannot open SSH master; check profile, remote paths and multiplexing support. {SETUP}"
+                "cannot open SSH master; check host, remote paths and multiplexing support"
             );
         }
         Ok(())

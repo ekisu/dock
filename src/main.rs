@@ -11,7 +11,6 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
-    io::{self, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt},
         process::CommandExt,
@@ -60,14 +59,8 @@ enum Action {
         #[arg(default_value = "codex")]
         provider: Provider,
         /// Path to a Codex CLI with Cloud and tcp-tunnel support
-        #[arg(long, conflicts_with_all=["host","profile"])]
+        #[arg(long)]
         codex: Option<String>,
-        /// Prompt for a legacy SSH profile instead of configuring Cloud
-        #[arg(long, conflicts_with = "host")]
-        profile: bool,
-        /// Check a specific SSH profile instead of configuring Cloud
-        #[arg(long, value_parser=id)]
-        host: Option<String>,
     },
     /// Start a fresh workspace from base, or register a runtime
     New(Box<NewArgs>),
@@ -132,7 +125,7 @@ struct NewArgs {
     name: String,
     #[arg(long, default_value = "codex")]
     provider: Provider,
-    /// Register an existing SSH profile instead of provisioning
+    /// Register an existing OpenSSH host instead of provisioning
     #[arg(long, value_parser=id)]
     host: Option<String>,
     /// Provision from an SSH-enabled saved environment (default: base)
@@ -228,7 +221,7 @@ fn home() -> Result<PathBuf> {
 }
 
 // Retired browser registrations may still be present in DOCK_HOME. They
-// can be forgotten explicitly but are never treated as SSH profiles.
+// can be forgotten explicitly but are never treated as SSH workspaces.
 fn read(path: &Path) -> Result<Option<Workspace>> {
     let data =
         fs::read(path).with_context(|| format!("cannot read {}; see dock ls", path.display()))?;
@@ -246,7 +239,7 @@ fn read(path: &Path) -> Result<Option<Workspace>> {
     };
     ensure!(
         id(&w.host).is_ok(),
-        "invalid SSH profile in {}",
+        "invalid SSH host in {}",
         path.display()
     );
     if let Some(p) = &w.portal {
@@ -260,37 +253,6 @@ fn read(path: &Path) -> Result<Option<Workspace>> {
         p.validate()?;
     }
     Ok(Some(w))
-}
-
-fn prompt_profile() -> Result<String> {
-    eprintln!("Codex Cloud SSH setup\n{}", ssh::SETUP);
-    eprintln!("Enter the profile name or a simple 'ssh NAME' command. Never paste keys or tokens.");
-    loop {
-        eprint!("SSH profile (Ctrl-D to cancel): ");
-        io::stderr().flush()?;
-        let mut line = String::new();
-        if io::stdin().read_line(&mut line)? == 0 {
-            eprintln!();
-            bail!(
-                "no profile provided; run dock auth --profile in a terminal or use dock auth --host NAME"
-            );
-        }
-        // Parse only an alias. Never execute pasted commands or SSH options.
-        let words: Vec<_> = line.split_whitespace().collect();
-        let host = match words.as_slice() {
-            [name] | ["ssh", name] if id(name).is_ok() => *name,
-            _ => {
-                eprintln!(
-                    "Expected a profile name like spatula or 'ssh spatula', without options."
-                );
-                continue;
-            }
-        };
-        match ssh::verify(host) {
-            Ok(()) => return Ok(host.to_owned()),
-            Err(err) => eprintln!("{err:#}"),
-        }
-    }
 }
 
 fn dispatch(action: Action) -> Result<()> {
@@ -316,24 +278,11 @@ fn dispatch(action: Action) -> Result<()> {
         Action::Cancel { job } => run::job(&dir, "cancel", &job)?,
         Action::Auth {
             provider: Provider::Codex,
-            host,
-            profile,
             codex,
         } => {
-            if !profile && host.is_none() {
-                let guard = fs::File::open(&dir)?;
-                guard.lock()?;
-                return auth::run(&codex.unwrap_or_else(portal::default_cli));
-            }
-            let host = match host {
-                Some(h) => {
-                    ssh::verify(&h)?;
-                    h
-                }
-                None => prompt_profile()?,
-            };
-            println!("Authenticated via {host}");
-            eprintln!("To register this workspace: dock new {host} --host {host}");
+            let guard = fs::File::open(&dir)?;
+            guard.lock()?;
+            auth::run(&codex.unwrap_or_else(portal::default_cli))?;
         }
         Action::Environments => cloud::environments()?,
         Action::New(args) => {
@@ -357,7 +306,7 @@ fn dispatch(action: Action) -> Result<()> {
                 source,
             } = *args;
             // Select the template before any network request. Never retry a
-            // failed provisioning attempt as a same-named SSH profile.
+            // failed provisioning attempt as a same-named SSH host.
             let provision = host.is_none() && portal.is_none() && source.is_none();
             let from = from.or_else(|| provision.then(|| "base".to_owned()));
             let empty = empty
@@ -491,7 +440,7 @@ fn dispatch(action: Action) -> Result<()> {
                     .collect();
                 println!("{}", serde_json::to_string(&entries)?);
             } else {
-                println!("NAME\tPROVIDER\tSSH PROFILE\tCONNECTION");
+                println!("NAME\tPROVIDER\tHOST\tCONNECTION");
                 for (name, host, up, transport) in rows {
                     let host = if transport == "portal" {
                         "(portal)"

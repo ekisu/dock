@@ -47,13 +47,6 @@ for _ in {1..100}; do
     sleep .03
 done
 [[ -f $tmp/pid ]] || { cat "$tmp/log"; exit 1; }
-"$dock" auth codex --host cloud || { cat "$tmp/log"; exit 1; }
-if "$dock" auth --profile </dev/null 2>"$tmp/empty"; then exit 1; fi
-grep -q 'dock auth --host NAME' "$tmp/empty"
-printf '%s\n' "ssh cloud; touch $tmp/unwanted" missing 'ssh cloud' |
-    "$dock" auth --profile 2>"$tmp/prompt" | grep -q 'Authenticated via cloud'
-grep -q 'no SSH mapping for missing' "$tmp/prompt"
-[[ ! -e $tmp/unwanted ]]
 mkdir "$tmp/a b"
 printf 'export ACTIVATED=yes HOME="%s"\n' "$tmp" >"$tmp/env"
 "$dock" new demo --provider codex --host cloud --cwd "$tmp/a b" --source "$tmp/env"
