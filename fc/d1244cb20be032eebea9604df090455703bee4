@@ -1,0 +1,52 @@
+tests/portal.rs
+  s_938a4e5fb3ee83::t_a722c6438fc94b 79-96
+src/devenv.rs
+  s_938a4e5fb3ee83::t_b11a0921dfcb12 1,101,104
+  s_938a4e5fb3ee83::t_a638dc1b6418e1 3-11,14,63-65,68-92,102-103,105,109,111-113,115-116,118-129,131,134,158,175-197,199
+  s_699c10e8c38df1::t_bdf55c30b7a67c 198
+src/cloud.rs
+  s_938a4e5fb3ee83::t_be49c77e484103 38,49-81,84-87,89-90,108-110,159-160,165-174,237-240,249-261
+src/auth.rs
+  s_938a4e5fb3ee83::t_36d0c932fc5ddf 15,36-40,43-81,99-100,115-130,132,147,154,159-162,171,219,226,230-235,249,252,306
+src/devenv/module.nix
+  s_938a4e5fb3ee83::t_d0cd247467153e 18-28
+README.md
+  s_938a4e5fb3ee83::t_032e2e247fb687 193-225
+src/devenv/dv
+  s_938a4e5fb3ee83::t_d41305eb5b8d46 15-16
+src/template.rs
+  s_938a4e5fb3ee83::t_1433777c18fca7 1-221,223-338
+  s_938a4e5fb3ee83::t_1d4edd19e241e3 222
+src/run.rs
+  s_938a4e5fb3ee83::t_3bae0cfb09125b 310-312,318,322,329,403-419,425-431,440,448,458,460
+  s_938a4e5fb3ee83::t_8ba210352ddcf9 420-424
+skills/dock/SKILL.md
+  s_938a4e5fb3ee83::t_d25324c9e1c13d 21
+src/main.rs
+  s_938a4e5fb3ee83::t_67d41436c931b4 8,78-80,530,554-571,631-637,642-644
+  s_938a4e5fb3ee83::t_bc91ac3497e0d1 490-493
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fcd1244cb20be032eebea9604df090455703bee4",
+  "prompts": {},
+  "sessions": {
+    "s_699c10e8c38df1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d652bff75ffewXQkdvY7VZPIXl",
+        "model": "unknown"
+      },
+      "human_author": "Ramon Dantas <ramon.dantas@facio.com>"
+    },
+    "s_938a4e5fb3ee83": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6564a877ffe4g4Qek6mA0cTP0",
+        "model": "unknown"
+      },
+      "human_author": "Ramon Dantas <ramon.dantas@facio.com>"
+    }
+  }
+}
