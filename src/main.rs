@@ -5,6 +5,7 @@ mod devenv;
 mod portal;
 mod run;
 mod ssh;
+mod template;
 mod transfer;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -74,6 +75,9 @@ enum Action {
     New(Box<NewArgs>),
     /// List runnable saved Codex Cloud environments
     Environments,
+    /// Publish prepared devenv workspaces for dock new --devenv to start from
+    #[command(subcommand)]
+    Template(template::TemplateAction),
     /// Upload a file or directory, respecting Git ignore rules for directory uploads
     #[command(
         long_about = "Upload a file or directory, respecting Git ignore rules for directory uploads.\n\nSelected symlinks cause an error unless --dereference is given."
@@ -483,7 +487,10 @@ fn read(path: &Path) -> Result<Option<Workspace>> {
             w.host == portal::HOST
                 && w.cwd.as_deref().is_some_and(|p| p.starts_with('/'))
                 && w.source.is_none()
-                && (p.revision.is_some() || w.cwd.as_deref().is_some_and(ssh::is_scratch)),
+                && (p.revision.is_some()
+                    || w.cwd
+                        .as_deref()
+                        .is_some_and(|p| p == template::DIR || ssh::is_scratch(p))),
             "invalid portal workspace"
         );
         p.validate()?;
@@ -520,6 +527,7 @@ fn dispatch(action: Action) -> Result<()> {
             auth::run(&codex.unwrap_or_else(portal::default_cli))?;
         }
         Action::Environments => cloud::environments()?,
+        Action::Template(action) => template::run(&dir, action)?,
         Action::New(args) => {
             let NewArgs {
                 name,
@@ -543,7 +551,24 @@ fn dispatch(action: Action) -> Result<()> {
             // Select the template before any network request. Never retry a
             // failed provisioning attempt as a same-named SSH host.
             let provision = host.is_none() && portal.is_none() && source.is_none();
-            let from = from.or_else(|| provision.then(|| "base".to_owned()));
+            let staged = devenv
+                .as_deref()
+                .map(|root| devenv::stage(root, &dir, machine.as_deref()))
+                .transpose()?;
+            let ready = match &staged {
+                Some(s) if from.is_none() => template::find(&s.hash)?,
+                _ => None,
+            };
+            if let (Some(root), Some(s), None) = (&devenv, &staged, &ready) {
+                eprintln!(
+                    "dock: no template for {} ({}), so this installs from scratch; dock template build prepares one",
+                    root.display(),
+                    s.hash
+                );
+            }
+            let from = from
+                .or(ready)
+                .or_else(|| provision.then(|| "base".to_owned()));
             let empty = empty
                 || devenv.is_some()
                 || (from.as_deref() == Some("base") && cwd.is_none() && revision.is_none());
@@ -560,10 +585,6 @@ fn dispatch(action: Action) -> Result<()> {
                 "--codex requires --from or --portal"
             );
             let setup = setup_file.map(fs::File::open).transpose()?;
-            let staged = devenv
-                .as_deref()
-                .map(|root| devenv::stage(root, &dir, machine.as_deref()))
-                .transpose()?;
             let portal = if let Some(template) = from {
                 ensure!(
                     empty || (cwd.is_some() && revision.is_some()),
@@ -607,12 +628,20 @@ fn dispatch(action: Action) -> Result<()> {
             );
             let mut processes = Vec::new();
             let register = || -> Result<()> {
-                if empty {
+                let ready = match &staged {
+                    Some(s) => template::present(&conn, &w, &s.hash)?,
+                    None => false,
+                };
+                if ready {
+                    w.cwd = Some(template::DIR.into());
+                } else if empty {
                     w.cwd = Some(conn.scratch(&w)?);
                 }
                 conn.connect(&w)?;
                 if let Some(staged) = staged {
-                    devenv::install(&conn, &w, staged)?;
+                    if !ready {
+                        devenv::install(&conn, &w, staged)?;
+                    }
                     if !no_up {
                         processes = devenv::auto_start(&conn, &w)?;
                     }

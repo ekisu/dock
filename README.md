@@ -190,6 +190,39 @@ profile (`~/.config/dock/profiles/default.nix`, or `--machine NAME` /
 [devenv guide](examples/agent/README.md) for setup, OpenCode and custom
 credential consumers.
 
+### Templates
+
+Installing from scratch takes minutes per workspace. Publish the result once
+and later workspaces start with it:
+
+```sh
+dock template build .      # publishes FOLDER-HASH and prints its name
+dock new lab --devenv .    # same files, same hash: starts from the template
+dock template ls           # names and contents
+dock template rm FOLDER-HASH
+```
+
+The hash covers the devenv files, your personal profile and Dock's bootstrap,
+not the folder's path, so DIR can live outside any project. A change to any of
+them gives a new hash; `dock new` then says that no template matches and
+installs from scratch. `devenv.lock` is required. List Docker images to
+include in `dock.images`:
+
+```nix
+{ pkgs, lib, options, ... }: {
+  config = {
+    packages = [ pkgs.go ];
+  } // lib.optionalAttrs (options ? dock) {
+    dock.images = [ "postgres:18" ];
+  };
+}
+```
+
+A build uses one Cloud turn and a preparation VM, and publishes a snapshot of
+its disk as a private environment. Workspaces created from it work in
+`/workspace/dock-template`. This relies on the undocumented API that the
+ChatGPT desktop app uses, which can change without notice.
+
 ## OpenSSH and remote editors
 
 Include `~/.ssh/dock.conf` at the **top** of `~/.ssh/config`, before any

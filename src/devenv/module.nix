@@ -15,6 +15,17 @@ in {
       default = [];
       description = "Processes for Dock to start after provisioning.";
     };
+    images = mkOption {
+      type = types.listOf (types.strMatching "[a-z0-9][a-zA-Z0-9._:/@-]*");
+      default = [];
+      description = "Docker images for Dock to pull after installing the packages.";
+    };
+    contents = mkOption {
+      type = types.listOf types.str;
+      readOnly = true;
+      internal = true;
+      default = lib.unique (map (p: p.name or "") config.packages);
+    };
     consumers = mkOption {
       default = {};
       type = types.attrsOf (types.submodule {

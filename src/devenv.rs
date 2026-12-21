@@ -1,9 +1,17 @@
-use crate::{Workspace, ssh::Connection, transfer};
+use crate::{Workspace, run, ssh::Connection, transfer};
 use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path};
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Stdio};
+
+pub struct Staged {
+    dir: tempfile::TempDir,
+    /// Identifies everything that gets installed: the project's files, the
+    /// personal profile and Dock's own bootstrap.
+    pub hash: String,
+}
 
 // Stage only configuration, never the caller's .env, state or home directory.
-pub fn stage(root: &Path, home: &Path, machine: Option<&str>) -> Result<tempfile::TempDir> {
+pub fn stage(root: &Path, home: &Path, machine: Option<&str>) -> Result<Staged> {
     let dir = tempfile::tempdir()?;
     for name in ["devenv.nix", "devenv.yaml", "devenv.lock"] {
         let src = root.join(name);
@@ -52,10 +60,36 @@ pub fn stage(root: &Path, home: &Path, machine: Option<&str>) -> Result<tempfile
     ] {
         fs::write(dir.path().join(name), data)?;
     }
-    Ok(dir)
+    let hash = fingerprint(dir.path())?;
+    fs::write(dir.path().join(".dock/hash"), format!("{hash}\n"))?;
+    Ok(Staged { dir, hash })
 }
 
-pub fn install(conn: &Connection, w: &Workspace, dir: tempfile::TempDir) -> Result<()> {
+fn fingerprint(root: &Path) -> Result<String> {
+    let mut files = vec![];
+    for dir in [root.to_owned(), root.join(".dock")] {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    let mut all = Sha256::new();
+    for path in files {
+        // Hash each file first, so content cannot move between files unseen.
+        all.update(Sha256::digest(
+            path.strip_prefix(root)?.as_os_str().as_encoded_bytes(),
+        ));
+        all.update(Sha256::digest(fs::read(&path)?));
+    }
+    Ok(hex::encode(all.finalize())[..8].to_owned())
+}
+
+/// Leaves the workspace directory with ./dv ready and dock.images pulled.
+pub fn install(conn: &Connection, w: &Workspace, staged: Staged) -> Result<()> {
+    let dir = staged.dir;
     transfer::copy(
         conn,
         w,
@@ -64,36 +98,40 @@ pub fn install(conn: &Connection, w: &Workspace, dir: tempfile::TempDir) -> Resu
         dir.path().to_str().context("non-UTF8 staging path")?,
         ".",
     )?;
-    ensure!(
-        conn.session(w, Some(&["sh".into(), ".dock/bootstrap".into()]))?
-            .status()?
-            .success(),
-        "devenv bootstrap failed"
-    );
+    run::setup(conn, w, &["sh", ".dock/bootstrap"])?;
+    for image in list(conn, w, "dock.images")? {
+        eprintln!("dock: pulling {image}");
+        run::setup(conn, w, &["docker", "pull", "-q", &image])?;
+    }
     Ok(())
 }
 
-pub fn auto_start(conn: &Connection, w: &Workspace) -> Result<Vec<String>> {
+fn list(conn: &Connection, w: &Workspace, option: &str) -> Result<Vec<String>> {
     let out = conn
-        .session(
-            w,
-            Some(&["./dv".into(), "eval".into(), "dock.autoStart".into()]),
-        )?
-        .stderr(std::process::Stdio::inherit())
+        .session(w, Some(&["./dv".into(), "eval".into(), option.into()]))?
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
         .output()?;
-    ensure!(out.status.success(), "cannot evaluate dock.autoStart");
-    #[derive(serde::Deserialize)]
-    struct Selection {
-        #[serde(rename = "dock.autoStart")]
-        names: Vec<String>,
-    }
-    let selection: Selection =
+    ensure!(out.status.success(), "cannot evaluate {option}");
+    let mut value: serde_json::Value =
         serde_json::from_slice(&out.stdout).context("invalid devenv eval output")?;
+    serde_json::from_value(value[option].take()).with_context(|| format!("invalid {option}"))
+}
+
+/// Names and versions, to describe a template.
+pub fn packages(conn: &Connection, w: &Workspace) -> Result<String> {
+    let mut all = list(conn, w, "dock.contents")?;
+    all.extend(list(conn, w, "dock.images")?);
+    Ok(all.join(", "))
+}
+
+pub fn auto_start(conn: &Connection, w: &Workspace) -> Result<Vec<String>> {
+    let names = list(conn, w, "dock.autoStart")?;
     ensure!(
-        selection.names.iter().all(|name| crate::id(name).is_ok()),
+        names.iter().all(|name| crate::id(name).is_ok()),
         "invalid process name in dock.autoStart"
     );
-    Ok(selection.names)
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -117,7 +155,7 @@ mod tests {
             (Some("none"), "{}"),
         ] {
             let staged = stage(project.path(), home.path(), name)?;
-            let root = staged.path();
+            let root = staged.dir.path();
             assert_eq!(
                 fs::read_to_string(root.join(".dock/machine.nix"))?,
                 expected
@@ -132,6 +170,31 @@ mod tests {
             "private-local"
         );
         assert!(!project.path().join(".dock").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn hash_follows_content_and_profile_but_not_location() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let hash = |files: &[(&str, &str)], machine| -> Result<String> {
+            let project = tempfile::tempdir()?;
+            for (name, data) in files {
+                fs::write(project.path().join(name), data)?;
+            }
+            Ok(stage(project.path(), home.path(), machine)?.hash)
+        };
+        let base = [("devenv.nix", "{}"), ("devenv.lock", "1")];
+        let first = hash(&base, None)?;
+        assert_eq!(first.len(), 8);
+        assert_eq!(first, hash(&base, None)?);
+        assert_eq!(first, hash(&base, Some("none"))?);
+        assert_ne!(first, hash(&[base[0], ("devenv.lock", "2")], None)?);
+        assert_ne!(first, hash(&[("devenv.nix", "{ }"), base[1]], None)?);
+        assert_ne!(first, hash(&[base[0]], None)?);
+        fs::create_dir(home.path().join("profiles"))?;
+        fs::write(home.path().join("profiles/default.nix"), "{ a = 1; }")?;
+        assert_ne!(first, hash(&base, None)?);
+        assert_eq!(first, hash(&base, Some("none"))?);
         Ok(())
     }
 }

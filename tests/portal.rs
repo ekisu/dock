@@ -75,15 +75,25 @@ fn wildcard_resolves_only_registered_portals_and_pins_their_key() {
     let cli = dir.path().join("codex");
     fs::write(&cli, "#!/bin/sh\necho \"$@\"\n").unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-    let workspace = serde_json::json!({
-        "host":"dock-cloud","cwd":"/workspace/dock.123456789012",
-        "portal":{"user":"agent","environment":"ccarenv_demo","host_key":key,
-                  "codex":cli,"revision":null}
-    });
-    fs::write(dir.path().join("demo.json"), workspace.to_string()).unwrap();
     fs::write(dir.path().join("profile.json"), r#"{"host":"cloud"}"#).unwrap();
-    let result = run(&["ssh-key", "demo.dock"]);
-    assert_eq!(result.stdout, format!("demo.dock {key}\n").as_bytes());
+    // Without a pinned revision, only directories that Dock creates are valid.
+    for (cwd, valid) in [
+        ("/workspace/other", false),
+        ("/workspace/dock-template", true),
+        ("/workspace/dock.123456789012", true),
+    ] {
+        let workspace = serde_json::json!({
+            "host":"dock-cloud","cwd":cwd,
+            "portal":{"user":"agent","environment":"ccarenv_demo","host_key":key,
+                      "codex":cli,"revision":null}
+        });
+        fs::write(dir.path().join("demo.json"), workspace.to_string()).unwrap();
+        let result = run(&["ssh-key", "demo.dock"]);
+        assert_eq!(result.status.success(), valid, "{cwd}");
+        if valid {
+            assert_eq!(result.stdout, format!("demo.dock {key}\n").as_bytes());
+        }
+    }
     let proxy = run(&["proxy", "demo.dock"]);
     assert_eq!(
         proxy.stdout,

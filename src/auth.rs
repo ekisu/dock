@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const CONFIGS: &str = "/v1/environment-configs";
 
-struct Api {
+pub(crate) struct Api {
     http: HttpClient,
     auth: CodexAuth,
     account: String,
@@ -33,15 +33,52 @@ impl Api {
             status.is_success(),
             "Codex Cloud environment API returned {status}; check account access and CLI compatibility"
         );
-        Ok(serde_json::from_slice(
-            &bounded_response_bytes(response, 1 << 20).await?,
-        )?)
+        let body = bounded_response_bytes(response, 1 << 20).await?;
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
-    // Include drafts and all pages, so a hidden or shared base cannot cause
-    // an accidental duplicate. Never PATCH an ID found in this scan.
-    async fn existing(&self) -> Result<Option<String>> {
-        let mut found = None;
+    pub(crate) async fn get(&self, path: &str) -> Result<Value> {
+        self.send(self.http.get(format!("{ORIGIN}{CONFIGS}/{path}")))
+            .await
+    }
+
+    pub(crate) async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(
+            self.http
+                .post(format!("{ORIGIN}{CONFIGS}/{path}"))
+                .json(body),
+        )
+        .await
+    }
+
+    pub(crate) async fn patch(&self, path: &str, body: &Value) -> Result<Value> {
+        let url = format!("{ORIGIN}{CONFIGS}/{path}");
+        self.send(self.http.request("PATCH".parse()?, url).json(body))
+            .await
+    }
+
+    pub(crate) async fn create(&self, body: &Value) -> Result<Value> {
+        self.send(self.http.post(format!("{ORIGIN}{CONFIGS}")).json(body))
+            .await
+    }
+
+    pub(crate) async fn delete(&self, id: &str) -> Result<()> {
+        let url = format!("{ORIGIN}{CONFIGS}/{id}");
+        self.send(self.http.request("DELETE".parse()?, url)).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn operation(&self, id: &str) -> Result<Value> {
+        let url = format!("{ORIGIN}/v1/environment-operations/{id}");
+        self.send(self.http.get(url)).await
+    }
+
+    /// Every personal and workspace configuration, including drafts.
+    pub(crate) async fn catalog(&self) -> Result<Vec<Value>> {
+        let mut found: Vec<Value> = Vec::new();
         for scope in ["user", "workspace"] {
             let mut cursor = None;
             let mut seen = std::collections::HashSet::new();
@@ -59,13 +96,8 @@ impl Api {
                     .as_array()
                     .context("missing environment catalog")?
                 {
-                    if item["name"] == "base" {
-                        let id = config_id(item)?;
-                        ensure!(
-                            found.as_deref().is_none_or(|prior| prior == id),
-                            "multiple environments named base; resolve the name conflict in Codex Cloud"
-                        );
-                        found = Some(id.to_owned());
+                    if !found.iter().any(|prior| prior["id"] == item["id"]) {
+                        found.push(item.clone());
                     }
                 }
                 match page.get("next_cursor") {
@@ -80,10 +112,24 @@ impl Api {
         Ok(found)
     }
 
-    async fn create(&self) -> Result<String> {
-        let root = format!("{ORIGIN}{CONFIGS}");
+    // The scan includes drafts and shared entries, so a hidden base cannot
+    // cause an accidental duplicate. Never PATCH an ID found in it.
+    async fn existing(&self) -> Result<Option<String>> {
+        let mut found = self.catalog().await?;
+        found.retain(|item| item["name"] == "base");
+        ensure!(
+            found.len() < 2,
+            "multiple environments named base; resolve the name conflict in Codex Cloud"
+        );
+        found
+            .first()
+            .map(|item| config_id(item).map(str::to_owned))
+            .transpose()
+    }
+
+    async fn create_base(&self) -> Result<String> {
         let created = self
-            .send(self.http.post(&root).json(&spec()))
+            .create(&spec())
             .await
             .context("could not create base; check the catalog before retrying")?;
         let id = config_id(&created)?;
@@ -98,21 +144,22 @@ impl Api {
             let version = created["version_id"]
                 .as_str()
                 .context("missing base version")?;
-            let url = format!("{root}/{id}/draft");
+            let url = format!("{id}/draft");
             let patch = json!({
                 "base_version_id": version,
                 "repositories": [],
                 "portals": {"ssh":true, "http_ports":[]}
             });
             let draft = self
-                .send(self.http.request("PATCH".parse()?, &url).json(&patch))
+                .patch(&url, &patch)
                 .await
                 .context("base created, but could not prepare its first published revision")?;
             let revision = validate_draft(&draft, id, version)?;
             let published = self
-                .send(self.http.post(format!("{url}/approve")).json(&json!({
-                    "expected_revision":revision
-                })))
+                .post(
+                    &format!("{url}/approve"),
+                    &json!({"expected_revision": revision}),
+                )
                 .await
                 .context("base created, but publication failed; inspect it in Codex Cloud")?;
             validate(&published, id)?;
@@ -121,7 +168,7 @@ impl Api {
     }
 }
 
-fn config_id(value: &Value) -> Result<&str> {
+pub(crate) fn config_id(value: &Value) -> Result<&str> {
     value["id"]
         .as_str()
         .filter(|id| {
@@ -169,19 +216,23 @@ fn validate_draft(value: &Value, id: &str, version: &str) -> Result<u64> {
     Ok(1)
 }
 
-async fn bootstrap() -> Result<()> {
+pub(crate) async fn api() -> Result<Api> {
     let (factory, auth) = cloud::login().await?;
     let account = auth.get_account_id().context("missing Codex account")?;
-    let client = cloud::from_login(&factory, &auth)?;
     let http = HttpClientBuilder::new()
         .without_redirects()
         .without_request_logging()
         .build_respecting_outbound_proxy_policy(&factory, ORIGIN, ClientRouteClass::Api)?;
-    let api = Api {
+    Ok(Api {
         http,
         auth,
         account,
-    };
+    })
+}
+
+async fn bootstrap() -> Result<()> {
+    let client = cloud::client().await?;
+    let api = api().await?;
     let existing = api.existing().await?;
     let created = existing.is_none();
     let id = match existing {
@@ -195,12 +246,10 @@ async fn bootstrap() -> Result<()> {
                     .any(|e| e.name == "base"),
                 "Cloud catalogs disagree about base; refusing to create a duplicate"
             );
-            api.create().await?
+            api.create_base().await?
         }
     };
-    let current = api
-        .send(api.http.get(format!("{ORIGIN}{CONFIGS}/{id}")))
-        .await?;
+    let current = api.get(&id).await?;
     validate(&current, &id)?;
     ensure!(
         current["status"] == "ready"
@@ -254,10 +303,7 @@ pub fn run(codex: &str) -> Result<()> {
             "Codex login failed"
         );
     }
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(bootstrap())
+    cloud::block_on(bootstrap())
 }
 
 #[cfg(test)]

@@ -307,26 +307,26 @@ const CONNECTION_LOST: i32 = 255;
 const RECONNECT_FOR: Duration = Duration::from_secs(300);
 
 /// Runs repeatable helpers over SSH and reconnects when the connection drops.
-struct Link {
-    conn: Connection,
-    w: Workspace,
+struct Link<'a> {
+    conn: &'a Connection,
+    w: &'a Workspace,
     connected: bool,
     lost: Option<Instant>,
     delay: Duration,
 }
 
-impl Link {
+impl Link<'_> {
     /// Returns the helper's exit code, or `None` when it should be repeated.
     /// A workspace that never answered fails at once, like other commands.
     fn attempt(&mut self, argv: &[String], out: &mut impl Write) -> Result<Option<i32>> {
-        let mut ssh = match self.conn.session(&self.w, Some(argv)) {
+        let mut ssh = match self.conn.session(self.w, Some(argv)) {
             Err(err) if self.connected => {
                 eprintln!("dock: {err:#}");
                 return self.pause();
             }
             other => other?,
         };
-        let up = self.conn.active(&self.w)?;
+        let up = self.conn.active(self.w)?;
         self.connected |= up;
         let started = Instant::now();
         let mut child = ssh
@@ -397,11 +397,38 @@ impl<W: Write> Write for Counted<W> {
     }
 }
 
-/// Follow a job until it ends. After a dropped connection, output resumes at
-/// the first byte not yet received; the job itself is never started again.
 pub fn attach(dir: &Path, job: &str) -> Result<()> {
     let (name, _) = job_target(job)?;
     let (conn, w) = workspace(dir, name)?;
+    std::process::exit(follow(&conn, &w, job, std::io::stdout().lock())?)
+}
+
+/// Run a long setup step as a job, so a dropped connection cannot cut it short.
+/// Its output goes to stderr.
+pub fn setup(conn: &Connection, w: &Workspace, command: &[&str]) -> Result<()> {
+    let job = format!("setup:{}", Uuid::new_v4().simple());
+    let mut argv = helper("detach", &job);
+    argv.extend(["0".into(), "none".into()]);
+    argv.extend(command.iter().map(|s| s.to_string()));
+    let started = conn
+        .session(w, Some(&argv))?
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status()?;
+    ensure!(started.success(), "cannot start {}", command.join(" "));
+    let code = follow(conn, w, &job, std::io::stderr().lock())?;
+    ensure!(
+        code == 0,
+        "{} failed with exit code {code}",
+        command.join(" ")
+    );
+    Ok(())
+}
+
+/// Follow a job until it ends and return its exit code. After a dropped
+/// connection, output resumes at the first byte not yet received; the job
+/// itself is never started again.
+fn follow(conn: &Connection, w: &Workspace, job: &str, out: impl Write) -> Result<i32> {
     let mut link = Link {
         conn,
         w,
@@ -410,7 +437,7 @@ pub fn attach(dir: &Path, job: &str) -> Result<()> {
         delay: Duration::ZERO,
     };
     let mut out = Counted {
-        inner: std::io::stdout().lock(),
+        inner: out,
         bytes: 0,
     };
     loop {
@@ -418,7 +445,7 @@ pub fn attach(dir: &Path, job: &str) -> Result<()> {
         argv.push(out.bytes.to_string());
         match link.attempt(&argv, &mut out)? {
             Some(0) => break,
-            Some(code) => std::process::exit(code),
+            Some(code) => return Ok(code),
             None => {}
         }
     }
@@ -428,9 +455,9 @@ pub fn attach(dir: &Path, job: &str) -> Result<()> {
         match link.attempt(&helper("status", job), &mut raw)? {
             Some(0) => {
                 let raw = String::from_utf8(raw).context("remote status output is not UTF-8")?;
-                std::process::exit(parse_job_state(&raw)?.1.unwrap_or(1));
+                return Ok(parse_job_state(&raw)?.1.unwrap_or(1));
             }
-            Some(code) => std::process::exit(code),
+            Some(code) => return Ok(code),
             None => {}
         }
     }

@@ -35,7 +35,7 @@ pub(crate) async fn login() -> Result<(HttpClientFactory, CodexAuth)> {
     Ok((factory, auth))
 }
 
-async fn client() -> Result<cloud::Client> {
+pub(crate) async fn client() -> Result<cloud::Client> {
     let (factory, auth) = login().await?;
     from_login(&factory, &auth)
 }
@@ -46,18 +46,48 @@ pub(crate) fn from_login(factory: &HttpClientFactory, auth: &CodexAuth) -> Resul
     Ok(cloud::Client::new(factory, ORIGIN, creds)?)
 }
 
-async fn start(codex: &str, config: &str) -> Result<Uuid> {
+pub(crate) fn block_on<T>(future: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(future)
+}
+
+pub(crate) async fn saved() -> Result<Vec<cloud::SavedEnvironment>> {
+    client()
+        .await?
+        .list_saved_environments()
+        .await
+        .context("cannot read Codex Cloud environments")
+}
+
+/// Model for conversations that Dock must create through the environment API.
+pub(crate) async fn default_model() -> Result<String> {
+    let raw = client().await?.list_models(None, Some(50), None).await?;
+    let models: serde_json::Value = serde_json::from_slice(&raw)?;
+    models["data"]
+        .as_array()
+        .and_then(|all| all.iter().find(|m| m["isDefault"] == true))
+        .and_then(|m| m["id"].as_str())
+        .map(str::to_owned)
+        .context("Codex Cloud lists no default model")
+}
+
+enum Chat<'a> {
+    New { config: &'a str },
+    Existing { thread: &'a str },
+}
+
+async fn start(codex: &str, chat: Chat<'_>) -> Result<Uuid> {
     // One submission only. Report the ID as soon as it is known so the
     // user can resume after an interruption without starting a second VM.
+    let (args, resumable) = match chat {
+        Chat::New { config } => (vec!["exec", "--cloud", "--env", config], true),
+        Chat::Existing { thread } => (vec!["exec", "resume", "--cloud", thread], false),
+    };
     let mut child = tokio::process::Command::new(codex)
-        .args([
-            "exec",
-            "--cloud",
-            "--env",
-            config,
-            "--json",
-            "--skip-git-repo-check",
-        ])
+        .args(args)
+        .args(["--json", "--skip-git-repo-check"])
         .arg(format!("{REQUEST}\n\n{CHECK}"))
         .kill_on_drop(true)
         .stdin(Stdio::null())
@@ -75,7 +105,9 @@ async fn start(codex: &str, config: &str) -> Result<Uuid> {
                 ensure!(thread.is_none(), "unexpected second Cloud thread");
                 let id =
                     Uuid::parse_str(event["thread_id"].as_str().context("missing thread ID")?)?;
-                eprintln!("Cloud setup: {id} (to recover, add --resume-setup {id})");
+                if resumable {
+                    eprintln!("Cloud setup: {id} (to recover, add --resume-setup {id})");
+                }
                 thread = Some(id);
             }
             Some("turn.completed") => complete = true,
@@ -124,11 +156,22 @@ async fn provision_inner(
             "ambiguous saved Cloud environment name"
         );
         eprintln!("Starting {template} on Codex Cloud...");
-        tokio::time::timeout(Duration::from_secs(180), start(&codex, &saved.id))
+        let chat = Chat::New { config: &saved.id };
+        tokio::time::timeout(Duration::from_secs(180), start(&codex, chat))
             .await
             .context("Cloud setup timed out; check the thread before retrying")??
     }
     .to_string();
+    runtime(&c, id, codex, revision).await
+}
+
+/// Identify the single runtime of a conversation from its recorded commands.
+async fn runtime(
+    c: &cloud::Client,
+    id: String,
+    codex: String,
+    revision: Option<String>,
+) -> Result<Portal> {
     let thread = c.read_thread(&id).await?;
     let environments = thread.environments.context("no Cloud runtime")?;
     let [env] = environments.as_slice() else {
@@ -191,15 +234,10 @@ async fn provision_inner(
 }
 
 pub fn environments() -> Result<()> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            for saved in client().await?.list_saved_environments().await? {
-                println!("{}", saved.name);
-            }
-            Ok(())
-        })
+    for saved in block_on(saved())? {
+        println!("{}", saved.name);
+    }
+    Ok(())
 }
 
 pub fn provision(
@@ -208,10 +246,19 @@ pub fn provision(
     codex: String,
     revision: Option<String>,
 ) -> Result<Portal> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(provision_inner(template, resume, codex, revision))
+    block_on(provision_inner(template, resume, codex, revision))
+}
+
+/// Verify the runtime behind a conversation that has not run anything yet.
+pub fn adopt(thread: &str, codex: &str) -> Result<Portal> {
+    block_on(async {
+        let chat = Chat::Existing { thread };
+        let id = tokio::time::timeout(Duration::from_secs(180), start(codex, chat))
+            .await
+            .context("Cloud setup timed out")??;
+        ensure!(id.to_string() == thread, "Codex answered in another chat");
+        runtime(&client().await?, id.to_string(), codex.into(), None).await
+    })
 }
 
 #[cfg(test)]
